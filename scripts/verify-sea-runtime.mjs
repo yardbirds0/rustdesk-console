@@ -2,13 +2,36 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 
+const REPO_ROOT = path.resolve(
+  path.dirname(fileURLToPath(import.meta.url)),
+  '..',
+);
 const SCRUBBED_ENV_KEY =
   /^(?:NODE_OPTIONS|NODE_PATH|DB_TYPE|DATA_DIR|NODE_ENV|SYSTEM_UPDATE_.*)$/i;
 
-export function verifySeaRuntime(executable, run) {
+function isInsideDirectory(parent, candidate) {
+  const relative = path.relative(parent, candidate);
+  return (
+    relative === '' ||
+    (!relative.startsWith('..') && !path.isAbsolute(relative))
+  );
+}
+
+export function verifySeaRuntime(executable, run, tmpRoot = os.tmpdir()) {
+  const realRepoRoot = fs.realpathSync(REPO_ROOT);
+  const resolvedTmpRoot = path.resolve(tmpRoot);
+  fs.mkdirSync(resolvedTmpRoot, { recursive: true });
+  const realTmpRoot = fs.realpathSync(resolvedTmpRoot);
+  if (isInsideDirectory(realRepoRoot, realTmpRoot)) {
+    throw new Error(
+      `Temporary staging root (${realTmpRoot}) must be outside the repository (${realRepoRoot})`,
+    );
+  }
+
   const temporary = fs.mkdtempSync(
-    path.join(os.tmpdir(), 'console-sea-check-'),
+    path.join(realTmpRoot, 'console-sea-check-'),
   );
   try {
     const dataDir = path.join(temporary, 'data');

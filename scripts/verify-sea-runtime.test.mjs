@@ -3,7 +3,13 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { verifySeaRuntime } from './verify-sea-runtime.mjs';
+
+const repoRoot = path.resolve(
+  path.dirname(fileURLToPath(import.meta.url)),
+  '..',
+);
 
 test('runs self-test and show-migrations with case-insensitive env scrubbing', () => {
   const calls = [];
@@ -56,6 +62,18 @@ test('runs self-test and show-migrations with case-insensitive env scrubbing', (
     );
   }
   assert.equal(fs.existsSync(path.dirname(calls[0].options.cwd)), false);
+});
+
+test('rejects a temporary staging root inside the repository checkout', () => {
+  const inRepoTmp = path.join(repoRoot, '.tmp', 'in-repo-sea-tmp-test');
+  try {
+    assert.throws(
+      () => verifySeaRuntime('dist-sea/rustdesk-console', () => {}, inRepoTmp),
+      /must be outside the repository/,
+    );
+  } finally {
+    fs.rmSync(inRepoTmp, { recursive: true, force: true });
+  }
 });
 
 test('stages bundle outside source directory when using default runner and cleans up on failure', () => {
