@@ -311,12 +311,13 @@ jobs:
     name: Finalize executable update manifest
     needs: [changelog, docker, github-release, sea-build, sea-build-musl]
     if: >-
-      ${{ always() &&
+      ${{ always() && !cancelled() &&
+          needs.changelog.result == 'success' &&
           needs.changelog.outputs.skipped == 'false' &&
           needs.docker.result == 'success' &&
           needs.github-release.result == 'success' &&
           needs.sea-build-musl.result == 'success' &&
-          needs.sea-build.result != 'cancelled' }}
+          (needs.sea-build.result == 'success' || needs.sea-build.result == 'failure') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7

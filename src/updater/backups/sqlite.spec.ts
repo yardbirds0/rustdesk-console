@@ -98,6 +98,7 @@ describe('native SQLite online backup, hbbs/hbbr exclusion, and incomplete backu
       { encoding: 'utf8' },
     );
     expect(child.status).toBe(0);
+    expect((await fs.stat(`${dbPath}-wal`)).size).toBeGreaterThan(0);
 
     await fs.mkdir(join(dataDir, 'avatars'), { mode: 0o750 });
     await fs.writeFile(join(dataDir, 'avatars', 'u1.png'), 'avatar-v1', {

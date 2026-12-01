@@ -739,9 +739,9 @@ export class MysqlBackupAdapter implements BackupAdapter {
         (sum, entry) => sum + (entry.kind === 'file' ? entry.size : 0),
         0,
       );
-      await checkSpace(context, manifest.databaseSize, undefined, 1, {
+      await checkSpace(context, 0, undefined, 1, {
         files: snapshotFileBytes,
-        database: manifest.databaseSize,
+        database: 0,
       });
       const schema = quote(session.config.database);
       const cleanup = [

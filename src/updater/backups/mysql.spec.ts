@@ -425,10 +425,14 @@ describe('MySQL backup adapter safety and recovery contract', () => {
       return runner(command);
     });
     expect(await adapter80.preflight(context)).toEqual([]);
+    await adapter80.backup(context);
     expect(
       calls
         .filter((c) => !c.args.includes('--version'))
         .every((c) => !c.args.includes('--no-login-paths')),
+    ).toBe(true);
+    expect(
+      calls.some((c) => c.executable === 'mysqldump' && Boolean(c.outputFile)),
     ).toBe(true);
     expect(options[0]).toContain('ssl-mode=DISABLED');
     expect(options[0]).toContain('get-server-public-key=1');

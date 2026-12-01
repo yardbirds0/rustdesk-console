@@ -147,6 +147,18 @@ for (const [label, mutate] of [
       i.peerRange = '^1';
     },
   ],
+  [
+    'non-string ACR digest',
+    (i) => {
+      i.docker.acrDigest = ['sha256:' + 'd'.repeat(64)];
+    },
+  ],
+  [
+    'malformed ACR digest',
+    (i) => {
+      i.docker.acrDigest = 'sha256:short';
+    },
+  ],
 ]) {
   test('rejects ' + label, (t) => {
     const input = fixture(t);

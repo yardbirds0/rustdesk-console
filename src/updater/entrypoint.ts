@@ -5,7 +5,7 @@ import {
   loadInstallation,
   validateInstallation,
 } from './installation';
-import { acquireProcessLock } from './io';
+import { acquireProcessLock, missing } from './io';
 import { terminal, UpdateStore, UUID } from './store';
 import { Planner } from './planner';
 import { OfficialCatalog } from './catalog';
@@ -26,7 +26,13 @@ async function assertProtectedJobFile(
     typeof process.getuid === 'function' &&
     process.getuid() === 0
   ) {
-    const stat = await fs.lstat(join(stateDir, 'jobs', `${jobId}.json`));
+    let stat: Awaited<ReturnType<typeof fs.lstat>>;
+    try {
+      stat = await fs.lstat(join(stateDir, 'jobs', `${jobId}.json`));
+    } catch (error) {
+      if (missing(error)) return;
+      throw error;
+    }
     assert(
       stat.isFile() &&
         !stat.isSymbolicLink() &&

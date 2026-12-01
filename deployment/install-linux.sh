@@ -30,7 +30,7 @@ set_args_check() {
 }
 set_args_check "$@"
 if [ -n "$config_file" ] && [ -f "$config_file" ]; then
-  if grep -Eiq '^[[:space:]]*DB_TYPE[[:space:]]*=[[:space:]]*["'\'']?[[:space:]]*(mysql|mariadb)[[:space:]]*["'\'']?[[:space:]]*$' -- "$config_file"; then
+  if tr -d '\r' < "$config_file" | grep -Eiq '^[[:space:]]*DB_TYPE[[:space:]]*=[[:space:]]*["'\'']?[[:space:]]*(mysql|mariadb)[[:space:]]*["'\'']?[[:space:]]*$'; then
     need_mysql=1
   fi
 fi
@@ -41,11 +41,11 @@ if command -v apt-get >/dev/null 2>&1; then
   if [ "$need_mysql" = 1 ]; then pkgs="$pkgs default-mysql-client"; fi
   DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends $pkgs
 elif command -v dnf >/dev/null 2>&1; then
-  pkgs="python3 ca-certificates libstdc++6 libatomic util-linux sqlite"
+  pkgs="python3 ca-certificates libstdc++ libatomic util-linux sqlite"
   if [ "$need_mysql" = 1 ]; then pkgs="$pkgs mariadb"; fi
   dnf install -y $pkgs
 elif command -v apk >/dev/null 2>&1; then
-  pkgs="python3 ca-certificates libstdc++6 libatomic util-linux sqlite"
+  pkgs="python3 ca-certificates libstdc++ libatomic util-linux sqlite"
   if [ "$need_mysql" = 1 ]; then pkgs="$pkgs mariadb-client mariadb-connector-c"; fi
   apk add --no-cache $pkgs
 else

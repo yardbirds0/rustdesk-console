@@ -93,7 +93,8 @@ export function assertArtifact(
     );
     assert(
       artifact.acrSha256 === undefined ||
-        /^[a-f0-9]{64}$/.test(artifact.acrSha256),
+        (typeof artifact.acrSha256 === 'string' &&
+          /^[a-f0-9]{64}$/.test(artifact.acrSha256)),
       'INVALID_ARTIFACT',
       'The ACR mirror image digest metadata is invalid.',
     );

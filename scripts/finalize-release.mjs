@@ -49,7 +49,8 @@ export function finalize({
     throw new Error('Missing immutable Docker descriptor');
   if (
     docker.acrDigest !== undefined &&
-    !/^sha256:[a-f0-9]{64}$/.test(docker.acrDigest)
+    (typeof docker.acrDigest !== 'string' ||
+      !/^sha256:[a-f0-9]{64}$/.test(docker.acrDigest))
   )
     throw new Error('Invalid ACR Docker descriptor');
   const artifacts = targets.map(([target, arch, libc]) => {

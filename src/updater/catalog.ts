@@ -55,7 +55,7 @@ export const officialFetch: FetchBytes = async (
         redirect: 'manual',
         signal: AbortSignal.timeout(
           limit <= 4 * 1024 * 1024
-            ? 6_000
+            ? 15_000
             : Math.max(120_000, Math.ceil(limit / (256 * 1024)) * 1000),
         ),
         headers,

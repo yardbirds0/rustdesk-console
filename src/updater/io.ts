@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { promises as fs } from 'node:fs';
-import { dirname } from 'node:path';
+import { dirname, resolve } from 'node:path';
 import { spawn } from 'node:child_process';
 import { UpdateError } from './errors';
 export function digest(value: unknown): string {
@@ -27,7 +27,19 @@ export async function atomicWriteText(
   mode = 0o600,
   dirMode = 0o700,
 ): Promise<void> {
-  await fs.mkdir(dirname(path), { recursive: true, mode: dirMode });
+  const parent = dirname(path);
+  const created = await fs.mkdir(parent, { recursive: true, mode: dirMode });
+  if (created && process.platform !== 'win32') {
+    const boundary = resolve(created);
+    let current = resolve(parent);
+    while (true) {
+      await fs.chmod(current, dirMode);
+      if (current === boundary) break;
+      const next = dirname(current);
+      if (next === current) break;
+      current = next;
+    }
+  }
   const temporary = `${path}.${randomUUID()}.tmp`;
   const handle = await fs.open(temporary, 'wx', mode);
   try {
