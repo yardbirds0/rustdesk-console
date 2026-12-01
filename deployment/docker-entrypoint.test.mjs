@@ -84,11 +84,13 @@ test(
     if touch "$SYSTEM_UPDATE_ROOT/state/forbidden" 2>/dev/null; then exit 1; fi
     if mv "$SYSTEM_UPDATE_ROOT" "$SYSTEM_UPDATE_ROOT.hijack" 2>/dev/null; then exit 1; fi
     if touch "$SYSTEM_UPDATE_ROOT/maintenance.json" 2>/dev/null; then exit 1; fi
+    test -z "${GITHUB_TOKEN:-}"
   `,
       ],
       {
         ...env,
         DOCKER_SOCKET: socket,
+        GITHUB_TOKEN: 'ghp_secret_must_not_reach_api',
         SYSTEM_UPDATE_IPC_DIR: join(root, 'ipc'),
         SYSTEM_UPDATE_SKIP_DAEMON: '1',
       },
@@ -351,5 +353,41 @@ test(
       env,
     );
     assert.equal(output, '0');
+  },
+);
+
+test(
+  'unwritable updater root gracefully skips optional daemon instead of crashing API startup',
+  { skip: requiresRootLinux },
+  async (t) => {
+    const { root, env } = await fixture(t);
+    const socket = join(root, 'docker.sock');
+    const server = createServer();
+    await new Promise((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(socket, resolve);
+    });
+    t.after(() => new Promise((resolve) => server.close(resolve)));
+    await fs.chmod(socket, 0o600);
+
+    // A regular file at SYSTEM_UPDATE_ROOT blocks mkdir -p "$state_dir", simulating read-only/unpreparable storage.
+    const blockedRoot = join(root, 'blocked-updater-root');
+    await fs.writeFile(blockedRoot, 'not-a-directory');
+    const result = spawnSync(
+      'sh',
+      [entrypoint, 'sh', '-c', 'printf "%s:%s" "$(id -u)" "${SYSTEM_UPDATE_SOCKET:-}"'],
+      {
+        encoding: 'utf8',
+        env: {
+          ...env,
+          DOCKER_SOCKET: socket,
+          SYSTEM_UPDATE_ROOT: blockedRoot,
+          SYSTEM_UPDATE_SKIP_DAEMON: '1',
+        },
+      },
+    );
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout.trim(), '1000:');
+    assert.match(result.stderr, /unable to prepare root-owned updater state/);
   },
 );

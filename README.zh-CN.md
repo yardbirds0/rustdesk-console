@@ -475,14 +475,14 @@ docker compose up -d
 
 支持受控更新的部署：
 
-- 标准 Docker Compose 部署
+- Linux Docker 部署（`docker compose`、群晖 Container Manager、Portainer、FnOS 或 `docker run`，需在后端容器挂载 `/var/run/docker.sock` 与 `/var/lib/rustdesk-console-updater` 持久卷）
 - 标准 Linux + systemd 安装（`install-linux.sh`）
 
-其他部署（直接运行可执行文件、源码、Windows/macOS）需要手动更新，并在启动前执行数据库迁移。
+其他部署（直接运行可执行文件、源码、Windows/macOS）需要手动更新，并在启动前执行数据库迁移。从早期 `1.12.x` 三容器 Compose（含独立 `updater` 服务）升级时，请先更新 `docker-compose.yml`、删除 `docker-compose.override.yml` 并执行一次 `docker compose pull && docker compose up -d --remove-orphans`。
 
 ### 更新做了什么
 
-1. 校验正在运行的 Compose 服务、挂载、配置哈希、官方 manifest 和镜像 digest；
+1. 校验正在运行的后端/前端容器、持久化挂载、官方 manifest 和镜像 SHA-256 digest（Linux systemd 同时校验受控配置文件哈希）；
 2. 下载并验证目标版本；
 3. 进入维护模式，阻止新的业务请求和后台写入；
 4. 备份数据库和业务文件；

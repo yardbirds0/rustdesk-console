@@ -456,4 +456,80 @@ describe('DockerEngine API client and container replacement config', () => {
       },
     ]);
   });
+
+  test('replacementConfig handles JSON null Env, container: network mode ExposedPorts, copy/unbindable bind options, and empty live port array fallback', () => {
+    const container: DockerContainer = {
+      Id: 'fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210',
+      Name: '/sidecar-net-console',
+      Image: 'sha256:old',
+      State: { Running: false, Status: 'exited' },
+      Config: {
+        Hostname: 'fedcba987654',
+        Image: 'databk/rustdesk-console:latest',
+        Env: null as unknown as string[],
+        ExposedPorts: { '3000/tcp': {} },
+      },
+      HostConfig: {
+        NetworkMode: 'container:shared-net-1',
+        Binds: [
+          'updater-state:/var/lib/rustdesk-console-updater:rw,copy',
+          '/srv/ro-dir:/mnt/ro:ro,runbindable',
+        ],
+        Mounts: [],
+      },
+      Mounts: [
+        {
+          Type: 'volume',
+          Name: 'updater-state',
+          Source: '/var/lib/docker/volumes/updater-state/_data',
+          Destination: '/var/lib/rustdesk-console-updater',
+          RW: true,
+        },
+        {
+          Type: 'bind',
+          Source: '/srv/ro-dir',
+          Destination: '/mnt/ro',
+          RW: false,
+        },
+      ],
+      NetworkSettings: {
+        Networks: null as unknown as Record<string, never>,
+        Ports: {},
+      },
+    };
+    const next = replacementConfig(
+      container,
+      { Env: null as unknown as string[], ExposedPorts: { '3000/tcp': {} } },
+      { Env: ['NODE_ENV=production'], ExposedPorts: { '3000/tcp': {} } },
+      'databk/rustdesk-console:1.13.0',
+    );
+    expect(next.Env).toEqual(['NODE_ENV=production']);
+    expect(next.ExposedPorts).toBeUndefined();
+    expect(next.Hostname).toBeUndefined();
+    // Both bind targets recognized despite copy/runbindable options -> no duplicate HostConfig.Mounts.
+    expect(next.HostConfig.Mounts).toEqual([]);
+
+    // Empty `[]` live Ports entry must fall back to savedPorts.
+    const bridgeContainer: DockerContainer = {
+      ...container,
+      HostConfig: {
+        NetworkMode: 'bridge',
+        PortBindings: { '3000/tcp': [{ HostIp: '0.0.0.0', HostPort: '' }] },
+      },
+      NetworkSettings: {
+        Networks: { bridge: {} },
+        Ports: { '3000/tcp': [] },
+      },
+    };
+    const withPorts = replacementConfig(
+      bridgeContainer,
+      {},
+      {},
+      'databk/rustdesk-console:1.13.0',
+      { '3000/tcp': [{ HostIp: '0.0.0.0', HostPort: '32788' }] },
+    );
+    expect(withPorts.HostConfig.PortBindings?.['3000/tcp']).toEqual([
+      { HostIp: '0.0.0.0', HostPort: '32788' },
+    ]);
+  });
 });

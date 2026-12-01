@@ -85,29 +85,38 @@ if [ "$(id -u)" = 0 ]; then
       if [ "$maint_dir_safe" != 1 ]; then
         echo "Skipping in-container updater daemon: $maintenance_dir must be a root-owned, traversable protected or sticky directory." >&2
       else
-        mkdir -p "$update_root" "$state_dir" "$ipc_dir" "$maintenance_dir"
-        chown -h 0:0 "$update_root" "$state_dir" "$ipc_dir"
-        chmod 755 "$update_root" "$ipc_dir"
-        chmod 700 "$state_dir"
-        if [ "$maint_dir_existed" = 0 ] || [ "$maintenance_dir" = "$update_root" ]; then
-          chown -h 0:0 "$maintenance_dir"
-          chmod 755 "$maintenance_dir"
-        fi
-        export SYSTEM_UPDATE_SOCKET="${SYSTEM_UPDATE_SOCKET:-$ipc_dir/control.sock}"
-        export SYSTEM_UPDATE_MAINTENANCE_FILE="$maintenance_file"
-        if [ "${SYSTEM_UPDATE_SKIP_DAEMON:-0}" != 1 ]; then
-          (
-            umask 077
-            unset HTTP_PROXY http_proxy ALL_PROXY all_proxy
-            if [ -n "${HTTPS_PROXY:-}${https_proxy:-}" ]; then
-              export NODE_USE_ENV_PROXY=1
+        state_ready=0
+        if mkdir -p "$update_root" "$state_dir" "$ipc_dir" "$maintenance_dir" 2>/dev/null &&
+          chown -h 0:0 "$update_root" "$state_dir" "$ipc_dir" 2>/dev/null &&
+          chmod 755 "$update_root" "$ipc_dir" 2>/dev/null &&
+          chmod 700 "$state_dir" 2>/dev/null; then
+          if [ "$maint_dir_existed" = 0 ] || [ "$maintenance_dir" = "$update_root" ]; then
+            if chown -h 0:0 "$maintenance_dir" 2>/dev/null && chmod 755 "$maintenance_dir" 2>/dev/null; then
+              state_ready=1
             fi
-            SYSTEM_UPDATE_STATE_DIR="$state_dir" \
-              SYSTEM_UPDATE_IPC_DIR="$ipc_dir" \
-              SYSTEM_UPDATE_SOCKET_UID=1000 \
-              DOCKER_SOCKET="$socket" \
-              exec node /app/dist/main.js --system-update-mode=docker-daemon
-          ) &
+          else
+            state_ready=1
+          fi
+        fi
+        if [ "$state_ready" != 1 ]; then
+          echo "Skipping in-container updater daemon: unable to prepare root-owned updater state at $update_root / $state_dir." >&2
+        else
+          export SYSTEM_UPDATE_SOCKET="${SYSTEM_UPDATE_SOCKET:-$ipc_dir/control.sock}"
+          export SYSTEM_UPDATE_MAINTENANCE_FILE="$maintenance_file"
+          if [ "${SYSTEM_UPDATE_SKIP_DAEMON:-0}" != 1 ]; then
+            (
+              umask 077
+              unset HTTP_PROXY http_proxy ALL_PROXY all_proxy
+              if [ -n "${HTTPS_PROXY:-}${https_proxy:-}" ]; then
+                export NODE_USE_ENV_PROXY=1
+              fi
+              SYSTEM_UPDATE_STATE_DIR="$state_dir" \
+                SYSTEM_UPDATE_IPC_DIR="$ipc_dir" \
+                SYSTEM_UPDATE_SOCKET_UID=1000 \
+                DOCKER_SOCKET="$socket" \
+                exec node /app/dist/main.js --system-update-mode=docker-daemon
+            ) &
+          fi
         fi
       fi
     fi
@@ -121,6 +130,7 @@ if [ "$(id -u)" = 0 ]; then
     # su-exec clears supplementary groups; retain only the explicitly mounted socket group.
     runtime_gid=$(stat -c '%g' "$socket")
   fi
+  unset GITHUB_TOKEN
   exec su-exec "1000:$runtime_gid" "$@"
 fi
 exec "$@"

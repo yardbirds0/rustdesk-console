@@ -3,6 +3,7 @@ import * as installationModule from './installation';
 import * as io from './io';
 import * as backupModule from './backups';
 import { DockerDeployment } from './adapters/docker';
+import { UpdateControl } from './control';
 import { updaterMain } from './entrypoint';
 import { testHarness } from '../../test/system-update/helpers';
 
@@ -137,6 +138,27 @@ describe('host recover command schedules the existing supervised worker', () => 
     expect(updated.view.finishedAt).toBeNull();
     expect(updated.view.resultCode).toBeNull();
     expect(updated.view.recoveryGuidance).toBeNull();
+    expect(context.deployment.startWorker).toHaveBeenCalledWith(
+      record.view.jobId,
+    );
+  });
+
+  test('control.reconcile skips expensive planner reload when no active job exists', async () => {
+    const reload = jest.fn(() => Promise.resolve(context.planner));
+    const control = new UpdateControl(context.planner, reload);
+    await control.reconcile();
+    expect(reload).not.toHaveBeenCalled();
+
+    const record = await recoveryJob();
+    record.view.status = 'succeeded';
+    await context.store.saveJob(record);
+    await control.reconcile();
+    expect(reload).not.toHaveBeenCalled();
+
+    record.view.status = 'running';
+    await context.store.saveJob(record);
+    await control.reconcile();
+    expect(reload).toHaveBeenCalledTimes(1);
     expect(context.deployment.startWorker).toHaveBeenCalledWith(
       record.view.jobId,
     );

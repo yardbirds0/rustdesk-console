@@ -62,6 +62,22 @@ Mounting `/var/run/docker.sock` grants host container control even without
 `privileged: true`; protect `.env` and host mounts accordingly, or omit the
 socket mount if you prefer manual image updates.
 
+### Migrating from 1.12.x 3-service Compose deployments
+
+Earlier `1.12.x` Compose deployments ran a third `updater` container executing
+`compose-bootstrap.mjs` along with `CONSOLE_INSTALL_DIR` and
+`docker-compose.override.yml`. Because that standalone `updater` service has
+been retired, migrate once manually before using one-click updates on this
+release:
+
+1. Replace `docker-compose.yml` with the latest version (removing the `updater`
+   service and legacy `updater-ipc:ro` / `updater-maintenance:ro` mounts, and
+   adding `updater-state:/var/lib/rustdesk-console-updater` plus
+   `/var/run/docker.sock:/var/run/docker.sock` on `rustdesk-console`).
+2. Delete `docker-compose.override.yml` and remove `CONSOLE_INSTALL_DIR` from
+   `.env`.
+3. Run `docker compose pull && docker compose up -d --remove-orphans`.
+
 ## Standard Linux installation
 
 Download the complete official backend archive matching the host CPU and libc,
@@ -116,10 +132,11 @@ the fence. Failed switching restores the old release and matching data only befo
 a durable commit decision. After `commit_decided` or `restore_decided`, recovery
 never replays an old snapshot over newly accepted writes.
 
-An unprovable recovery remains `recovery_required` with maintenance active. On Linux,
-run `sudo rustdesk-console-recover JOB_UUID`; on Docker, run the backend image with
-its `/data`, updater state volume (`/var/lib/rustdesk-console-updater`), and
-`/var/run/docker.sock` mounts plus
+An unprovable recovery (or a graceful host reboot that stops the Docker worker
+while `rustdesk-console` is stopped during switching) remains in recovery mode
+with maintenance active. On Linux, run `sudo rustdesk-console-recover JOB_UUID`;
+on Docker, run the backend image with its `/data`, updater state volume
+(`/var/lib/rustdesk-console-updater`), and `/var/run/docker.sock` mounts plus
 `-e SYSTEM_UPDATE_STATE_DIR=/var/lib/rustdesk-console-updater/state --system-update-mode=recover --job-id=JOB_UUID`.
 Do not start another job, delete locks, clear maintenance or replace data to hide
 an unresolved state.

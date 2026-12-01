@@ -113,6 +113,13 @@ export class UpdateControl {
   }
   async reconcile(): Promise<void> {
     await this.serialized(async () => {
+      const existing = await this.currentPlanner.store.current();
+      if (
+        !existing ||
+        terminal(existing) ||
+        existing.view.status === 'recovery_required'
+      )
+        return;
       const planner = await this.refreshPlanner();
       const record = await planner.store.current();
       if (

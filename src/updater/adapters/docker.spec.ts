@@ -75,6 +75,7 @@ describe('DockerDeployment end-to-end discovery, ACR update, and rollback', () =
   const latestTags = new Map<string, string>();
   let activeStoreRef: UpdateStore | null = null;
   let activeInstallationId = '';
+  let lastExecCreateBody: Record<string, unknown> | null = null;
 
   function findByRef(ref: string): DockerContainer | undefined {
     const clean = decodeURIComponent(ref).replace(/^\/+/, '');
@@ -114,6 +115,7 @@ describe('DockerDeployment end-to-end discovery, ACR update, and rollback', () =
     latestTags.clear();
     activeStoreRef = null;
     activeInstallationId = '';
+    lastExecCreateBody = null;
 
     images.set('sha256:backend-1.0.0', {
       Id: 'sha256:backend-1.0.0',
@@ -369,6 +371,7 @@ describe('DockerDeployment end-to-end discovery, ACR update, and rollback', () =
             url.pathname,
           );
           if (req.method === 'POST' && execCreateMatch) {
+            lastExecCreateBody = body;
             res.statusCode = 201;
             res.end(JSON.stringify({ Id: 'exec-health-1' }));
             return;
@@ -691,6 +694,7 @@ describe('DockerDeployment end-to-end discovery, ACR update, and rollback', () =
     expect(updatedBackend.Image).toBe('sha256:backend-1.1.0');
     expect(updatedWeb.Image).toBe('sha256:web-1.1.0');
     // Local `:latest` tags were updated so future `docker compose up -d` never downgrades!
+    expect(lastExecCreateBody?.User).toBe('1000');
     expect(
       latestTags.get(`${DEFAULT_ACR_DOMAIN}/databk/rustdesk-console`),
     ).toBe('sha256:backend-1.1.0');
@@ -996,5 +1000,57 @@ describe('DockerDeployment end-to-end discovery, ACR update, and rollback', () =
     expect(badDb.discoveryBlockers.map((b) => b.code)).toEqual(
       expect.arrayContaining(['DATABASE_UNSUPPORTED', 'STATE_NOT_ISOLATED']),
     );
+
+    // Overlapping stateDir inside dataDir must NEVER write installation-id.json or mysql.password into dataDir.
+    const nestedStateDir = join(dataDir, 'nested-updater-state');
+    backend.Config.Env = [
+      `PORT=${appPort}`,
+      `DATA_DIR=${dataDir}`,
+      'DB_TYPE=mysql',
+      'DB_HOST=host.docker.internal',
+      'DB_USERNAME=console',
+      'DB_PASSWORD=top-secret-password',
+      'DB_DATABASE=rustdesk_console',
+      'SYSTEM_UPDATE_MYSQL_EXCLUSIVE_SCHEMA=true',
+    ];
+    const webContainer = findByRef('synology-rustdesk-console-web-1')!;
+    webContainer.Config.Env = null as unknown as string[];
+    const unisolated = await discoverDockerInstallation({
+      stateDir: nestedStateDir,
+    });
+    expect(unisolated.discoveryBlockers.map((b) => b.code)).toContain(
+      'STATE_NOT_ISOLATED',
+    );
+    await expect(
+      fs.stat(join(nestedStateDir, 'installation-id.json')),
+    ).rejects.toMatchObject({ code: 'ENOENT' });
+    await expect(
+      fs.stat(join(nestedStateDir, 'mysql.password')),
+    ).rejects.toMatchObject({ code: 'ENOENT' });
+
+    // Worker container must inherit ExtraHosts / DNS settings from backend for host-MySQL / custom DNS.
+    backend.Config.Env = [`PORT=${appPort}`, `DATA_DIR=${dataDir}`];
+    backend.HostConfig.ExtraHosts = ['host.docker.internal:host-gateway'];
+    backend.HostConfig.Dns = ['10.0.0.53'];
+    backend.HostConfig.DnsSearch = ['corp.internal'];
+    backend.HostConfig.DnsOptions = ['ndots:2'];
+    const dnsDiscovered = await discoverDockerInstallation();
+    expect(dnsDiscovered.discoveryBlockers).toEqual([]);
+    const dnsDeployment = new DockerDeployment(dnsDiscovered.installation);
+    const workerJobId = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
+    await dnsDeployment.startWorker(workerJobId);
+    const workerContainer = findByRef(
+      `rustdesk-console-update-${workerJobId}`,
+    )!;
+    expect(workerContainer.HostConfig.ExtraHosts).toEqual([
+      'host.docker.internal:host-gateway',
+    ]);
+    expect(workerContainer.HostConfig.Dns).toEqual(['10.0.0.53']);
+    expect(workerContainer.HostConfig.DnsSearch).toEqual(['corp.internal']);
+    expect(workerContainer.HostConfig.DnsOptions).toEqual(['ndots:2']);
+    expect(workerContainer.HostConfig.RestartPolicy).toEqual({
+      Name: 'on-failure',
+      MaximumRetryCount: 10,
+    });
   });
 });

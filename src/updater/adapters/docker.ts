@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { promises as fs, readFileSync } from 'node:fs';
-import { join, posix, resolve } from 'node:path';
+import { isAbsolute, join, posix, relative, resolve } from 'node:path';
 import {
   Blocker,
   Component,
@@ -41,9 +41,9 @@ export interface DiscoveredDockerContext {
   discoveryBlockers: Blocker[];
 }
 
-function parseEnvList(entries: string[] = []): Record<string, string> {
+function parseEnvList(entries?: string[] | null): Record<string, string> {
   const map: Record<string, string> = {};
-  for (const item of entries) {
+  for (const item of entries ?? []) {
     const idx = item.indexOf('=');
     if (idx < 0) map[item] = '';
     else map[item.slice(0, idx)] = item.slice(idx + 1);
@@ -310,12 +310,12 @@ function syntheticComponent(
 }
 
 function isHelperOrBackupContainer(
-  labels: Record<string, string> | undefined,
-  names: string[] = [],
+  labels: Record<string, string> | null | undefined,
+  names?: string[] | null,
 ): boolean {
   if (labels?.['io.rustdesk-console.update-job']) return true;
   if (labels?.['com.docker.compose.oneoff'] === 'True') return true;
-  return names.some((n) => /-previous-[0-9a-f-]{8,}$/i.test(n));
+  return (names ?? []).some((n) => /-previous-[0-9a-f-]{8,}$/i.test(n));
 }
 
 function selectUniqueWebMatch(
@@ -402,6 +402,45 @@ export async function findPairedWebContainer(
   return selected;
 }
 
+const ephemeralInstallationIds = new Map<string, string>();
+
+function pathsOverlap(left: string, right: string): boolean {
+  const a = resolve(left);
+  const b = resolve(right);
+  const relAB = relative(a, b);
+  const relBA = relative(b, a);
+  return (
+    relAB === '' ||
+    (!relAB.startsWith('..') && !isAbsolute(relAB)) ||
+    relBA === '' ||
+    (!relBA.startsWith('..') && !isAbsolute(relBA))
+  );
+}
+
+async function resolveFallbackInstallationId(
+  stateDir: string,
+  allowRead: boolean,
+): Promise<string> {
+  if (allowRead) {
+    try {
+      const existing = await readJson<{ installationId: string }>(
+        join(stateDir, 'installation-id.json'),
+      );
+      if (existing?.installationId && UUID.test(existing.installationId)) {
+        return existing.installationId;
+      }
+    } catch {
+      /* Fall back to a stable per-process ID when unreadable or absent. */
+    }
+  }
+  let cached = ephemeralInstallationIds.get(stateDir);
+  if (!cached) {
+    cached = randomUUID();
+    ephemeralInstallationIds.set(stateDir, cached);
+  }
+  return cached;
+}
+
 async function ensureInstallationId(stateDir: string): Promise<string> {
   await fs.mkdir(stateDir, { recursive: true, mode: 0o700 });
   await assertProtectedStateDir(stateDir);
@@ -464,8 +503,8 @@ export async function discoverDockerInstallation(options?: {
       join(updateRoot, 'maintenance.json'),
   );
   const healthReader = options?.healthReader ?? readHealth;
+  const stateIsolated = !pathsOverlap(stateDir, dataDir);
 
-  const installationId = await ensureInstallationId(stateDir);
   const engine = new DockerEngine(socketPath);
   const discoveryBlockers: Blocker[] = [];
   const fallbackPlatform: Platform = {
@@ -481,12 +520,16 @@ export async function discoverDockerInstallation(options?: {
     const selfId = options?.selfContainerId ?? detectSelfContainerId();
     backend = await engine.inspect(selfId);
   } catch (error) {
+    const fallbackInstallationId = await resolveFallbackInstallationId(
+      stateDir,
+      stateIsolated,
+    );
     const build = readBuildInfo();
     return {
       discoveryBlockers: [safeError(error).blocker()],
       installation: {
         schemaVersion: 1,
-        installationId,
+        installationId: fallbackInstallationId,
         deployment: 'managed-compose',
         platform: fallbackPlatform,
         stateDir,
@@ -568,18 +611,18 @@ export async function discoverDockerInstallation(options?: {
     backend.Mounts ?? [],
     maintenanceFile,
   );
-  if (
-    !stateMount ||
-    !stateMount.RW ||
-    !maintenanceMount ||
-    !maintenanceMount.RW
-  ) {
+  const stateWritableMount = Boolean(stateMount?.RW && maintenanceMount?.RW);
+  if (!stateWritableMount) {
     discoveryBlockers.push({
       code: 'DEPLOYMENT_UPDATER_STATE_UNMOUNTED',
       message:
         'Mount a writable persistent volume at /var/lib/rustdesk-console-updater (e.g. updater-state:/var/lib/rustdesk-console-updater) before updating.',
     });
   }
+  const canPersistState = stateIsolated && stateWritableMount;
+  const installationId = canPersistState
+    ? await ensureInstallationId(stateDir)
+    : await resolveFallbackInstallationId(stateDir, stateIsolated);
 
   let web: DockerContainer | null = null;
   try {
@@ -680,7 +723,7 @@ export async function discoverDockerInstallation(options?: {
     const passwordFile = join(stateDir, 'mysql.password');
     const password = env.DB_PASSWORD ?? process.env.DB_PASSWORD ?? '';
     const storedPassword = `${password}\n`;
-    if (validPort) {
+    if (validPort && canPersistState) {
       await fs.mkdir(stateDir, { recursive: true, mode: 0o700 });
       await assertProtectedStateDir(stateDir);
       let shouldWritePassword = true;
@@ -1025,19 +1068,13 @@ export class DockerDeployment implements DeploymentAdapter {
         prepared[component] ?? (await this.engine.image(nextImageRef)).Id;
       const nextImage = await this.engine.image(verifiedImageId);
 
-      // Re-assert version tag and (when tracked) `:latest` against the verified immutable image ID.
+      // Re-assert version tag against the verified immutable image ID.
+      // Local `:latest` is updated only in `commit()` after health verification succeeds.
       await this.engine.tagImage(
         verifiedImageId,
         source.repository,
         target.version,
       );
-      if (this.tracksLatestTag(component)) {
-        await this.engine.tagImage(
-          verifiedImageId,
-          source.repository,
-          'latest',
-        );
-      }
 
       const current = await this.engine.inspect(liveName);
       const oldImage = await this.engine
@@ -1165,6 +1202,7 @@ export class DockerDeployment implements DeploymentAdapter {
           this.settings.backendName,
           ['node', '-e', probeScript, socketInsideBackend],
           5_000,
+          '1000',
         );
         if (result.exitCode === 0 && result.stdout.trim()) {
           const value = JSON.parse(result.stdout.trim()) as {
@@ -1275,6 +1313,18 @@ export class DockerDeployment implements DeploymentAdapter {
     // retires them safely once the job reaches terminal `succeeded`.
     const backend = await this.engine.inspect(this.settings.backendName);
     const web = await this.engine.inspect(this.settings.webName);
+    for (const change of plan.view.components.filter(
+      (c) => c.action === 'update',
+    )) {
+      if (!this.tracksLatestTag(change.component)) continue;
+      const source = parseOfficialImage(
+        this.configuredImage(change.component),
+        change.component,
+      );
+      if (!source) continue;
+      const live = change.component === 'backend' ? backend : web;
+      await this.engine.tagImage(live.Image, source.repository, 'latest');
+    }
     const next: Installation = {
       ...structuredClone(this.installation),
       current: structuredClone(plan.targets),
@@ -1485,7 +1535,29 @@ export class DockerDeployment implements DeploymentAdapter {
       },
       HostConfig: {
         Mounts: workerMounts,
-        RestartPolicy: { Name: 'on-failure', MaximumRetryCount: 3 },
+        RestartPolicy: { Name: 'on-failure', MaximumRetryCount: 10 },
+        ...(referenceBackend.HostConfig?.ExtraHosts?.length
+          ? {
+              ExtraHosts: structuredClone(
+                referenceBackend.HostConfig.ExtraHosts,
+              ),
+            }
+          : {}),
+        ...(referenceBackend.HostConfig?.Dns?.length
+          ? { Dns: structuredClone(referenceBackend.HostConfig.Dns) }
+          : {}),
+        ...(referenceBackend.HostConfig?.DnsSearch?.length
+          ? {
+              DnsSearch: structuredClone(referenceBackend.HostConfig.DnsSearch),
+            }
+          : {}),
+        ...(referenceBackend.HostConfig?.DnsOptions?.length
+          ? {
+              DnsOptions: structuredClone(
+                referenceBackend.HostConfig.DnsOptions,
+              ),
+            }
+          : {}),
         ...(hostMode ? { NetworkMode: 'host' } : {}),
       },
       ...(hostMode || Object.keys(endpoints).length === 0

@@ -85,6 +85,10 @@ export interface DockerHostConfig extends Record<string, unknown> {
   Binds?: string[];
   Links?: string[] | null;
   VolumesFrom?: string[] | null;
+  ExtraHosts?: string[] | null;
+  Dns?: string[] | null;
+  DnsSearch?: string[] | null;
+  DnsOptions?: string[] | null;
   NetworkMode?: string;
   UTSMode?: string;
   RestartPolicy?: { Name: string; MaximumRetryCount?: number };
@@ -527,6 +531,7 @@ export class DockerEngine {
     containerName: string,
     cmd: string[],
     timeout = 10_000,
+    user?: string,
   ): Promise<{ exitCode: number; stdout: string }> {
     const created = await this.call<{ Id: string }>(
       'POST',
@@ -536,6 +541,7 @@ export class DockerEngine {
         AttachStderr: true,
         Tty: false,
         Cmd: cmd,
+        ...(user ? { User: user } : {}),
       },
       timeout,
     );
@@ -647,14 +653,15 @@ export class DockerEngine {
 
   async stop(name: string, timeoutSeconds = 60): Promise<void> {
     const current = await this.inspect(name);
-    if (current.State.Running) {
+    if (current.State.Running || current.State.Status === 'restarting') {
       await this.call(
         'POST',
         `/containers/${encodeURIComponent(name)}/stop?t=${timeoutSeconds}`,
       );
     }
+    const after = await this.inspect(name);
     assert(
-      !(await this.inspect(name)).State.Running,
+      !after.State.Running && after.State.Status !== 'restarting',
       'SERVICES_STILL_WRITING',
       'The Docker container did not stop within the shutdown window.',
     );
@@ -736,9 +743,12 @@ export class DockerEngine {
 
   async detachNetworks(container: DockerContainer): Promise<void> {
     const actual = await this.inspect(container.Id);
-    for (const network of Object.keys(container.NetworkSettings.Networks)) {
+    const actualNetworks = actual.NetworkSettings?.Networks ?? {};
+    for (const network of Object.keys(
+      container.NetworkSettings?.Networks ?? {},
+    )) {
       if (network === 'host' || network === 'none') continue;
-      if (!actual.NetworkSettings.Networks[network]) continue;
+      if (!actualNetworks[network]) continue;
       await this.call(
         'POST',
         `/networks/${encodeURIComponent(network)}/disconnect`,
@@ -749,13 +759,15 @@ export class DockerEngine {
 
   async restoreNetworks(
     container: DockerContainer,
-    savedNetworks: Record<string, DockerEndpoint> = container.NetworkSettings
-      .Networks,
+    savedNetworks?: Record<string, DockerEndpoint> | null,
   ): Promise<void> {
     const actual = await this.inspect(container.Id);
-    for (const [network, endpoint] of Object.entries(savedNetworks)) {
+    const actualNetworks = actual.NetworkSettings?.Networks ?? {};
+    const desiredNetworks =
+      savedNetworks ?? container.NetworkSettings?.Networks ?? {};
+    for (const [network, endpoint] of Object.entries(desiredNetworks)) {
       if (network === 'host' || network === 'none') continue;
-      if (actual.NetworkSettings.Networks[network]) continue;
+      if (actualNetworks[network]) continue;
       await this.call(
         'POST',
         `/networks/${encodeURIComponent(network)}/connect`,
@@ -821,7 +833,7 @@ function parseBindTarget(bind: string): string | undefined {
   const looksLikeOptions =
     parts.length >= 3 &&
     !last.startsWith('/') &&
-    /^(ro|rw|z|Z|delegated|cached|consistent|nocopy|r?(private|shared|slave))(,(ro|rw|z|Z|delegated|cached|consistent|nocopy|r?(private|shared|slave)))*$/.test(
+    /^(ro|rw|z|Z|delegated|cached|consistent|copy|nocopy|r?(private|shared|slave|unbindable))(,(ro|rw|z|Z|delegated|cached|consistent|copy|nocopy|r?(private|shared|slave|unbindable)))*$/.test(
       last,
     );
   const rawTarget = looksLikeOptions ? parts[parts.length - 2] : last;
@@ -865,9 +877,9 @@ export function replacementConfig(
     }
   }
 
-  const parseEnvMap = (items: string[] = []) =>
+  const parseEnvMap = (items?: string[] | null) =>
     new Map(
-      items.map((entry) => {
+      (items ?? []).map((entry) => {
         const idx = entry.indexOf('=');
         return idx < 0 ? [entry, entry] : [entry.slice(0, idx), entry];
       }),
@@ -899,13 +911,19 @@ export function replacementConfig(
 
   config.Image = image;
   const host = structuredClone(container.HostConfig);
+  const isContainerNetwork = Boolean(
+    host.NetworkMode?.startsWith('container:'),
+  );
   const specialNetworkMode =
     host.NetworkMode === 'host' ||
     host.NetworkMode === 'none' ||
-    Boolean(host.NetworkMode?.startsWith('container:'));
+    isContainerNetwork;
+  if (isContainerNetwork) {
+    delete config.ExposedPorts;
+  }
   if (
     (config.Hostname && config.Hostname === container.Id.slice(0, 12)) ||
-    host.NetworkMode?.startsWith('container:') ||
+    isContainerNetwork ||
     host.UTSMode === 'host'
   ) {
     delete config.Hostname;
@@ -914,16 +932,19 @@ export function replacementConfig(
     host.Links = host.Links.map(normalizeDockerLink);
   }
   for (const [port, bindings] of Object.entries(host.PortBindings ?? {})) {
-    config.ExposedPorts ??= {};
-    if (!(port in config.ExposedPorts)) {
-      config.ExposedPorts[port] = {};
+    if (!isContainerNetwork) {
+      config.ExposedPorts ??= {};
+      if (!(port in config.ExposedPorts)) {
+        config.ExposedPorts[port] = {};
+      }
     }
     if (
       Array.isArray(bindings) &&
       bindings.some((binding) => !binding.HostPort || binding.HostPort === '0')
     ) {
+      const livePorts = container.NetworkSettings?.Ports?.[port];
       const actual =
-        container.NetworkSettings?.Ports?.[port] ?? savedPorts?.[port];
+        livePorts && livePorts.length > 0 ? livePorts : savedPorts?.[port];
       assert(
         actual?.length,
         'DOCKER_PORT_UNRESOLVED',
