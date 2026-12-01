@@ -320,6 +320,7 @@ test('compose-bootstrap keeps legacy recovery_required jobs in read-only standby
   }
   assert.equal(capabilities.status, 200);
   assert.equal(capabilities.body.blockers[0].code, 'RECOVERY_REQUIRED');
+  assert.match(capabilities.body.blockers[0].message, new RegExp(jobId));
   await new Promise((r) => setTimeout(r, 80));
   assert.equal(launched, 0);
 
@@ -327,6 +328,126 @@ test('compose-bootstrap keeps legacy recovery_required jobs in read-only standby
   const exitCode = await bootstrapPromise;
   assert.equal(exitCode, 0);
   assert.equal(launched, 0);
+});
+
+test('compose-bootstrap restarts a stopped legacy 1.12 worker and surfaces concrete recovery guidance if worker is missing', async (t) => {
+  const root = await fs.mkdtemp(join(tmpdir(), 'console-legacy-stalled-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+
+  const stateDir = join(root, 'updater-state');
+  const jobsDir = join(stateDir, 'jobs');
+  await fs.mkdir(jobsDir, { recursive: true });
+  const installationId = randomUUID();
+  const jobId = randomUUID();
+  const workerImage = `ghcr.io/databk/rustdesk-console@sha256:${'a'.repeat(64)}`;
+  const jobFile = join(jobsDir, `${jobId}.json`);
+  const record = {
+    view: {
+      protocolVersion: 1,
+      installationId,
+      jobId,
+      planId: randomUUID(),
+      status: 'running',
+      phase: 'committing',
+      components: [],
+      createdAt: '2026-12-01T00:00:00.000Z',
+      updatedAt: '2026-12-01T00:00:01.000Z',
+      finishedAt: null,
+      resultCode: null,
+      safeMessage: 'Committing.',
+      recoveryGuidance: null,
+    },
+    originalInstallation: {
+      installationId,
+      stateDir,
+      compose: {
+        projectName: 'legacy-console',
+        projectDirectory: '/opt/rustdesk-console-compose',
+        workerImage,
+      },
+    },
+  };
+  await fs.writeFile(jobFile, JSON.stringify(record));
+
+  // 1. Stopped legacy 1.12 worker container -> restarted automatically and hands over when done.
+  const startedIds = [];
+  let workerRunning = false;
+  const socket1 = testSocketPath(root, 'restart');
+  const p1 = runComposeBootstrap({
+    composeRoot: root,
+    stateDir,
+    socketPath: socket1,
+    maintenanceFile: join(root, 'updater-maintenance', 'maintenance.json'),
+    pollIntervalMs: 20,
+    signalSource: new EventEmitter(),
+    log: () => {},
+    inspectWorker: async (name) => {
+      assert.equal(name, `legacy-console-update-${jobId}`);
+      return {
+        status: 'found',
+        container: {
+          Id: 'legacy-worker-id',
+          State: { Running: workerRunning },
+          Config: {
+            Labels: {
+              'io.rustdesk-console.update-job': jobId,
+              'io.rustdesk-console.installation': installationId,
+            },
+          },
+        },
+      };
+    },
+    startWorker: async (id) => {
+      startedIds.push(id);
+      workerRunning = true;
+      record.view.status = 'succeeded';
+      record.view.finishedAt = '2026-12-01T00:02:00.000Z';
+      await fs.writeFile(jobFile, JSON.stringify(record));
+      return true;
+    },
+    launchDaemon: () => ({ kill: () => {}, done: Promise.resolve(0) }),
+  });
+  assert.equal(await p1, 0);
+  assert.deepEqual(startedIds, ['legacy-worker-id']);
+
+  // 2. Missing legacy 1.12 worker container -> after grace window, switches blocker from JOB_ACTIVE to actionable RECOVERY_REQUIRED.
+  record.view.status = 'running';
+  record.view.finishedAt = null;
+  await fs.writeFile(jobFile, JSON.stringify(record));
+  const socket2 = testSocketPath(root, 'missing');
+  const signals = new EventEmitter();
+  const logs = [];
+  const p2 = runComposeBootstrap({
+    composeRoot: root,
+    stateDir,
+    socketPath: socket2,
+    maintenanceFile: join(root, 'updater-maintenance', 'maintenance.json'),
+    pollIntervalMs: 20,
+    legacyWorkerGraceMs: 10,
+    signalSource: signals,
+    log: (line) => logs.push(line),
+    inspectWorker: async () => ({ status: 'missing', container: null }),
+    launchDaemon: () => ({ kill: () => {}, done: Promise.resolve(0) }),
+  });
+  let caps;
+  for (let attempt = 0; attempt < 40; attempt++) {
+    try {
+      caps = await postUnix(socket2, { operation: 'capabilities', body: {} });
+      if (caps.body.blockers?.[0]?.code === 'RECOVERY_REQUIRED') break;
+    } catch {
+      /* Wait for server. */
+    }
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  assert.equal(caps?.body.blockers[0].code, 'RECOVERY_REQUIRED');
+  assert.ok(caps?.body.blockers[0].message.includes(jobId));
+  assert.ok(caps?.body.blockers[0].message.includes(workerImage));
+  assert.ok(
+    caps?.body.blockers[0].message.includes('--system-update-mode=recover'),
+  );
+  assert.ok(logs.some((line) => line.includes(workerImage)));
+  signals.emit('SIGTERM');
+  assert.equal(await p2, 0);
 });
 
 test('startLegacyCompatServer serves read-only IPC directly and clears activeJobId for terminal jobs', async (t) => {
