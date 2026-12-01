@@ -1,3 +1,4 @@
+import { promises as fs } from 'node:fs';
 import { join } from 'node:path';
 import * as installationModule from './installation';
 import * as io from './io';
@@ -162,5 +163,42 @@ describe('host recover command schedules the existing supervised worker', () => 
     expect(context.deployment.startWorker).toHaveBeenCalledWith(
       record.view.jobId,
     );
+  });
+
+  test('control.listen in UID mode validates pre-existing custom parent directories without mutating their permissions', async () => {
+    const originalSocketUid = process.env.SYSTEM_UPDATE_SOCKET_UID;
+    process.env.SYSTEM_UPDATE_SOCKET_UID = '1000';
+    const chmodSpy = jest.spyOn(fs, 'chmod').mockResolvedValue(undefined);
+    const chownSpy = jest.spyOn(fs, 'chown').mockResolvedValue(undefined);
+    const lstatSpy = jest.spyOn(fs, 'lstat').mockResolvedValue({
+      isDirectory: () => true,
+      isSymbolicLink: () => false,
+      uid: 0,
+      mode: 0o041777,
+    } as Awaited<ReturnType<typeof fs.lstat>>);
+    const control = new UpdateControl(context.planner);
+    const customSock =
+      process.platform === 'win32'
+        ? `\\\\.\\pipe\\console-custom-parent-${Date.now()}`
+        : join(context.root, 'control.sock');
+    let server: Awaited<ReturnType<typeof control.listen>> | undefined;
+    try {
+      server = await control.listen(customSock);
+      // Parent directory (`/tmp`-style 1777) must NOT have chmod/chown called on it; only the socket file itself is chowned/chmodded.
+      expect(chmodSpy).toHaveBeenCalledTimes(1);
+      expect(chmodSpy).toHaveBeenCalledWith(customSock, 0o600);
+      expect(chownSpy).toHaveBeenCalledTimes(1);
+      expect(chownSpy).toHaveBeenCalledWith(customSock, 1000, 0);
+    } finally {
+      if (server) {
+        await new Promise<void>((res) => server!.close(() => res()));
+      }
+      lstatSpy.mockRestore();
+      chmodSpy.mockRestore();
+      chownSpy.mockRestore();
+      if (originalSocketUid === undefined)
+        delete process.env.SYSTEM_UPDATE_SOCKET_UID;
+      else process.env.SYSTEM_UPDATE_SOCKET_UID = originalSocketUid;
+    }
   });
 });

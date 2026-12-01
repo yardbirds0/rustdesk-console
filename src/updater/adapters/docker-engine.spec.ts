@@ -531,5 +531,38 @@ describe('DockerEngine API client and container replacement config', () => {
     expect(withPorts.HostConfig.PortBindings?.['3000/tcp']).toEqual([
       { HostIp: '0.0.0.0', HostPort: '32788' },
     ]);
+
+    // docker run -P (PublishAllPorts) with empty PortBindings must materialize captured ports while preserving explicit fixed bindings.
+    const publishAllContainer: DockerContainer = {
+      ...bridgeContainer,
+      HostConfig: {
+        NetworkMode: 'bridge',
+        PublishAllPorts: true,
+        PortBindings: {
+          '21114/tcp': [{ HostIp: '127.0.0.1', HostPort: '21114' }],
+        },
+      },
+      NetworkSettings: {
+        Networks: { bridge: {} },
+        Ports: {},
+      },
+    };
+    const withPublishAll = replacementConfig(
+      publishAllContainer,
+      {},
+      {},
+      'databk/rustdesk-console:1.13.0',
+      {
+        '3000/tcp': [{ HostIp: '0.0.0.0', HostPort: '49152' }],
+        '21114/tcp': [{ HostIp: '127.0.0.1', HostPort: '21114' }],
+      },
+    );
+    expect(withPublishAll.HostConfig.PortBindings?.['3000/tcp']).toEqual([
+      { HostIp: '0.0.0.0', HostPort: '49152' },
+    ]);
+    expect(withPublishAll.HostConfig.PortBindings?.['21114/tcp']).toEqual([
+      { HostIp: '127.0.0.1', HostPort: '21114' },
+    ]);
+    expect(withPublishAll.ExposedPorts?.['3000/tcp']).toEqual({});
   });
 });

@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { createServer, Server } from 'node:http';
 import { promises as fs } from 'node:fs';
-import { dirname } from 'node:path';
+import { dirname, resolve } from 'node:path';
 import { CreateJobRequest, CreateJobResponse, JobRecord } from './contracts';
 import { Planner } from './planner';
 import { assert, safeError } from './errors';
@@ -212,9 +212,33 @@ export class UpdateControl {
         'IPC_USER_MISSING',
         'The managed application user must be configured for the private updater socket.',
       );
-      await fs.mkdir(dirname(socketPath), { recursive: true, mode: 0o755 });
-      await fs.chown(dirname(socketPath), 0, 0);
-      await fs.chmod(dirname(socketPath), 0o755);
+      const parent = dirname(socketPath);
+      const isDedicatedDir =
+        resolve(parent) === '/run/rustdesk-console-updater';
+      let existed = false;
+      try {
+        const stat = await fs.lstat(parent);
+        existed = true;
+        if (!isDedicatedDir) {
+          const mode = stat.mode & 0o7777;
+          assert(
+            stat.isDirectory() &&
+              !stat.isSymbolicLink() &&
+              stat.uid === 0 &&
+              (mode & 0o001) !== 0 &&
+              ((mode & 0o022) === 0 || (mode & 0o1000) !== 0),
+            'IPC_PARENT_UNSAFE',
+            'The custom updater socket parent directory must be a root-owned, traversable protected or sticky directory.',
+          );
+        }
+      } catch (error: unknown) {
+        if (!missing(error)) throw error;
+      }
+      if (!existed || isDedicatedDir) {
+        await fs.mkdir(parent, { recursive: true, mode: 0o755 });
+        await fs.chown(parent, 0, 0);
+        await fs.chmod(parent, 0o755);
+      }
     } else {
       assert(
         Number.isSafeInteger(gid) && gid > 0,

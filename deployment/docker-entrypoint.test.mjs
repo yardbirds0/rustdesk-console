@@ -202,17 +202,21 @@ for (const mode of ['updater', 'docker-daemon', 'worker', 'recover']) {
 }
 
 test(
-  'legacy compose-bootstrap.mjs exits with migration notice without spawning daemon',
+  'legacy compose-bootstrap.mjs passes through as root with umask 077 without touching DATA_DIR or spawning docker-daemon',
   { skip: requiresRootLinux },
   async (t) => {
-    const { env } = await fixture(t);
-    const result = spawnSync(
-      'sh',
-      [entrypoint, 'node', '/app/deployment/compose-bootstrap.mjs'],
-      { encoding: 'utf8', env },
+    const { root, env } = await fixture(t);
+    const probeScript = join(root, 'compose-bootstrap.mjs');
+    await fs.writeFile(
+      probeScript,
+      'process.stdout.write(`${process.getuid()}:${process.umask().toString(8)}:${process.env.SYSTEM_UPDATE_SOCKET || ""}`);\n',
     );
-    assert.equal(result.status, 1);
-    assert.match(result.stderr, /compose-bootstrap\.mjs.*retired/);
+    const result = spawnSync('sh', [entrypoint, 'node', probeScript], {
+      encoding: 'utf8',
+      env,
+    });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout.trim(), '0:77:');
   },
 );
 

@@ -63,32 +63,6 @@ Mounting `/var/run/docker.sock` grants host container control even without
 `privileged: true`; protect `.env` and host mounts accordingly, or omit the
 socket mount if you prefer manual image updates.
 
-### Migrating from 1.12.x 3-service Compose deployments
-
-Earlier `1.12.x` Compose deployments ran a third `updater` container executing
-`compose-bootstrap.mjs` along with `CONSOLE_INSTALL_DIR` and
-`docker-compose.override.yml`. Because that standalone `updater` service has
-been retired, migrate once manually before using one-click updates on this
-release:
-
-1. First confirm no legacy `1.12.x` update job is active or in
-   `recovery_required` (and no active maintenance fence remains in
-   `updater-maintenance/maintenance.json`). If a legacy job is unfinished,
-   complete or recover it using the existing `1.12.x` Compose deployment before
-   changing any Compose files, and keep the old `updater-state/` journal and
-   backups until the migrated deployment is verified healthy.
-2. Replace `docker-compose.yml` with the latest version (removing the `updater`
-   service and legacy `updater-ipc:ro` / `updater-maintenance:ro` mounts, and
-   adding `updater-state:/var/lib/rustdesk-console-updater` plus
-   `/var/run/docker.sock:/var/run/docker.sock` on `rustdesk-console`).
-3. Delete `docker-compose.override.yml` and remove `CONSOLE_INSTALL_DIR` from
-   `.env`.
-4. Pull and recreate the Console services while removing the retired `updater`
-   container:
-   `docker compose pull rustdesk-console rustdesk-console-web && docker compose up -d --remove-orphans rustdesk-console rustdesk-console-web`
-   (if `COMPOSE_PROFILES=server` is enabled, scoping the command to the two
-   Console services avoids restarting `hbbs`/`hbbr`).
-
 ## Standard Linux installation
 
 Download the complete official backend archive matching the host CPU and libc,

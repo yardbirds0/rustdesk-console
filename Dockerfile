@@ -33,6 +33,7 @@ RUN npm ci --omit=dev
 
 # Copy built application from builder stage
 COPY --from=builder /app/dist ./dist
+COPY deployment/compose-bootstrap.mjs ./deployment/compose-bootstrap.mjs
 COPY deployment/docker-entrypoint.sh /usr/local/bin/console-entrypoint
 RUN chmod 755 /usr/local/bin/console-entrypoint
 COPY network/tcp-observation.js ./network/

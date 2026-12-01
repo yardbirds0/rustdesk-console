@@ -92,6 +92,7 @@ export interface DockerHostConfig extends Record<string, unknown> {
   NetworkMode?: string;
   UTSMode?: string;
   RestartPolicy?: { Name: string; MaximumRetryCount?: number };
+  PublishAllPorts?: boolean;
   PortBindings?: Record<string, { HostIp: string; HostPort: string }[]>;
 }
 
@@ -974,6 +975,33 @@ export function replacementConfig(
         'Dynamically allocated host ports could not be resolved from the running container.',
       );
       host.PortBindings![port] = structuredClone(actual);
+    }
+  }
+  if (!isContainerNetwork && host.PublishAllPorts) {
+    const publishedKeys = new Set<string>([
+      ...Object.keys(container.NetworkSettings?.Ports ?? {}),
+      ...Object.keys(savedPorts ?? {}),
+    ]);
+    for (const port of publishedKeys) {
+      const livePorts = container.NetworkSettings?.Ports?.[port];
+      const captured =
+        livePorts && livePorts.length > 0 ? livePorts : savedPorts?.[port];
+      if (!captured?.length) continue;
+      host.PortBindings ??= {};
+      const existingBindings = host.PortBindings[port];
+      const hasExplicitFixed =
+        Array.isArray(existingBindings) &&
+        existingBindings.length > 0 &&
+        existingBindings.every(
+          (binding) => Boolean(binding.HostPort) && binding.HostPort !== '0',
+        );
+      if (!hasExplicitFixed) {
+        host.PortBindings[port] = structuredClone(captured);
+      }
+      config.ExposedPorts ??= {};
+      if (!(port in config.ExposedPorts)) {
+        config.ExposedPorts[port] = {};
+      }
     }
   }
 

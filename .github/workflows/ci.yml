@@ -22,7 +22,7 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm test -- --runInBand
-      - run: node --test network/*.test.mjs scripts/*.test.mjs
+      - run: node --test network/*.test.mjs scripts/*.test.mjs deployment/compose-bootstrap.test.mjs
       - run: python3 -m unittest discover -s deployment -p "test_*.py"
 
   server-profile:

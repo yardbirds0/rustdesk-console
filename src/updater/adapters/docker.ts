@@ -908,6 +908,20 @@ export class DockerDeployment implements DeploymentAdapter {
     );
   }
 
+  private createdContainersPath(planId: string): string {
+    return join(
+      this.installation.stateDir,
+      `docker-created-${planId.slice(0, 12)}.json`,
+    );
+  }
+
+  private tagMutationsPath(planId: string): string {
+    return join(
+      this.installation.stateDir,
+      `docker-tags-${planId.slice(0, 12)}.json`,
+    );
+  }
+
   private savedPortsPath(): string {
     return join(this.installation.stateDir, 'docker-ports.json');
   }
@@ -921,6 +935,67 @@ export class DockerDeployment implements DeploymentAdapter {
       );
     } catch {
       return {};
+    }
+  }
+
+  private async readCreatedContainers(
+    planId: string,
+  ): Promise<Partial<Record<Component, string>>> {
+    try {
+      return await readJson<Partial<Record<Component, string>>>(
+        this.createdContainersPath(planId),
+      );
+    } catch {
+      return {};
+    }
+  }
+
+  private async readTagMutations(planId: string): Promise<
+    {
+      repository: string;
+      tag: string;
+      previousId: string | null;
+      nextId: string;
+    }[]
+  > {
+    try {
+      return await readJson<
+        {
+          repository: string;
+          tag: string;
+          previousId: string | null;
+          nextId: string;
+        }[]
+      >(this.tagMutationsPath(planId));
+    } catch {
+      return [];
+    }
+  }
+
+  private assertRecordedIdentity(
+    component: Component,
+    container: DockerContainer,
+    code: 'INSTALLATION_DRIFT' | 'CONFIGURATION_DRIFT',
+  ): void {
+    const expectedId =
+      component === 'backend' ? this.settings.backendId : this.settings.webId;
+    const expectedImageId =
+      component === 'backend'
+        ? this.settings.backendImageId
+        : this.settings.webImageId;
+    if (expectedId) {
+      assert(
+        container.Id === expectedId,
+        code,
+        `The ${component} container changed after discovery. Preview the update again.`,
+      );
+    }
+    if (expectedImageId) {
+      assert(
+        container.Image === expectedImageId,
+        code,
+        `The ${component} container image changed after discovery. Preview the update again.`,
+      );
     }
   }
 
@@ -956,6 +1031,8 @@ export class DockerDeployment implements DeploymentAdapter {
     }
     const backend = await this.engine.inspect(this.settings.backendName);
     const web = await this.engine.inspect(this.settings.webName);
+    this.assertRecordedIdentity('backend', backend, 'INSTALLATION_DRIFT');
+    this.assertRecordedIdentity('web', web, 'INSTALLATION_DRIFT');
     return digest(
       canonical({
         installationId: this.installation.installationId,
@@ -1024,37 +1101,71 @@ export class DockerDeployment implements DeploymentAdapter {
     if (Object.keys(prepared).length > 0) {
       await atomicWrite(this.preparedStatePath(plan.view.planId), prepared);
     }
+    // Re-verify live container identities right after potentially long image pulls,
+    // before the worker writes the maintenance fence or stops any container.
+    for (const component of ['backend', 'web'] as const) {
+      const live = await this.engine.inspect(this.containerName(component));
+      this.assertRecordedIdentity(component, live, 'CONFIGURATION_DRIFT');
+    }
   }
 
   async stopApplications(): Promise<void> {
-    const savedPorts = await this.readSavedPorts();
+    const activeJob = await new UpdateStore(this.installation.stateDir)
+      .current()
+      .catch(() => null);
+    const createdIds = activeJob
+      ? await this.readCreatedContainers(activeJob.plan.view.planId)
+      : {};
+    const inspected: { component: Component; container: DockerContainer }[] =
+      [];
+    // Verify BOTH container identities before stopping either container so an
+    // external recreation can never be stopped by an in-flight update job.
     for (const component of ['web', 'backend'] as const) {
       const existing = await this.engine.find(this.containerName(component));
-      if (existing) {
-        if (existing.State.Running && existing.NetworkSettings?.Ports) {
-          const activePorts: NonNullable<
-            DockerContainer['NetworkSettings']['Ports']
-          > = {};
-          for (const [port, bindings] of Object.entries(
-            existing.NetworkSettings.Ports,
-          )) {
-            if (Array.isArray(bindings) && bindings.length > 0) {
-              activePorts[port] = structuredClone(bindings);
-            }
-          }
-          if (Object.keys(activePorts).length > 0) {
-            savedPorts[existing.Id] = activePorts;
-            // Flush BEFORE stopping so a failure on the next container cannot lose dynamic ports.
-            await atomicWrite(this.savedPortsPath(), savedPorts);
+      if (!existing) continue;
+      const expectedOrigId =
+        component === 'backend' ? this.settings.backendId : this.settings.webId;
+      const allowedIds = new Set<string>(
+        [expectedOrigId, createdIds[component]].filter((id): id is string =>
+          Boolean(id),
+        ),
+      );
+      if (allowedIds.size > 0) {
+        assert(
+          allowedIds.has(existing.Id),
+          'CONFIGURATION_DRIFT',
+          `The ${component} container changed before shutdown and will not be stopped.`,
+        );
+      }
+      inspected.push({ component, container: existing });
+    }
+
+    const savedPorts = await this.readSavedPorts();
+    for (const { container: existing } of inspected) {
+      if (existing.State.Running && existing.NetworkSettings?.Ports) {
+        const activePorts: NonNullable<
+          DockerContainer['NetworkSettings']['Ports']
+        > = {};
+        for (const [port, bindings] of Object.entries(
+          existing.NetworkSettings.Ports,
+        )) {
+          if (Array.isArray(bindings) && bindings.length > 0) {
+            activePorts[port] = structuredClone(bindings);
           }
         }
-        await this.engine.stop(existing.Id);
+        if (Object.keys(activePorts).length > 0) {
+          savedPorts[existing.Id] = activePorts;
+          // Flush BEFORE stopping so a failure on the next container cannot lose dynamic ports.
+          await atomicWrite(this.savedPortsPath(), savedPorts);
+        }
       }
+      await this.engine.stop(existing.Id);
     }
   }
 
   async switchApplications(plan: PersistedPlan): Promise<void> {
     const prepared = await this.readPreparedImages(plan.view.planId);
+    const createdIds = await this.readCreatedContainers(plan.view.planId);
     const savedPorts = await this.readSavedPorts();
     for (const change of plan.view.components.filter(
       (item) => item.action === 'update',
@@ -1084,15 +1195,7 @@ export class DockerDeployment implements DeploymentAdapter {
       );
 
       const current = await this.engine.inspect(liveName);
-      const expectedOrigId =
-        component === 'backend' ? this.settings.backendId : this.settings.webId;
-      if (expectedOrigId) {
-        assert(
-          current.Id === expectedOrigId,
-          'CONFIGURATION_DRIFT',
-          `The ${component} container changed after the update plan was validated.`,
-        );
-      }
+      this.assertRecordedIdentity(component, current, 'CONFIGURATION_DRIFT');
       const oldImage = await this.engine
         .image(current.Image)
         .catch(() => ({ Id: current.Image, Config: {} }));
@@ -1104,13 +1207,23 @@ export class DockerDeployment implements DeploymentAdapter {
         savedPorts[current.Id],
       );
 
-      if (await this.engine.find(prevName)) {
-        await this.engine.remove(prevName);
+      const stalePrev = await this.engine.find(prevName);
+      if (stalePrev) {
+        assert(
+          stalePrev.Id === current.Id,
+          'OWNERSHIP_UNCERTAIN',
+          'The backup container name is already occupied by an unrelated container.',
+        );
       }
       // Rename BEFORE detaching networks so `restoreDeployment` always finds `prevName`.
       await this.engine.rename(current.Id, prevName);
       await this.engine.detachNetworks(current);
       const createdId = await this.engine.create(liveName, createSpec);
+      createdIds[component] = createdId;
+      await atomicWrite(
+        this.createdContainersPath(plan.view.planId),
+        createdIds,
+      );
       const created = await this.engine.inspect(createdId);
       assert(
         created.Image === verifiedImageId,
@@ -1255,6 +1368,25 @@ export class DockerDeployment implements DeploymentAdapter {
   async restoreDeployment(record: JobRecord): Promise<void> {
     const planId = record.plan.view.planId;
     const origDocker = record.originalInstallation.docker;
+    const createdIds = await this.readCreatedContainers(planId);
+    const tagMutations = await this.readTagMutations(planId);
+
+    // Only restore `:latest` tags that THIS job actually modified, and only if
+    // they still point to the image written by this job.
+    for (const mutation of tagMutations) {
+      if (!mutation.previousId) continue;
+      const currentTag = await this.engine
+        .image(`${mutation.repository}:${mutation.tag}`)
+        .catch(() => null);
+      if (currentTag?.Id === mutation.nextId) {
+        await this.engine.tagImage(
+          mutation.previousId,
+          mutation.repository,
+          mutation.tag,
+        );
+      }
+    }
+
     for (const component of ['web', 'backend'] as const) {
       const liveName = this.containerName(component);
       const prevName = this.backupContainerName(component, planId);
@@ -1262,40 +1394,36 @@ export class DockerDeployment implements DeploymentAdapter {
         component === 'backend'
           ? origDocker?.backendNetworks
           : origDocker?.webNetworks;
-      const origImageRef =
-        component === 'backend'
-          ? origDocker?.backendImage
-          : origDocker?.webImage;
+      const origId =
+        component === 'backend' ? origDocker?.backendId : origDocker?.webId;
       const origImageId =
         component === 'backend'
           ? origDocker?.backendImageId
           : origDocker?.webImageId;
 
-      const trackedLatest =
-        component === 'backend'
-          ? (origDocker?.backendUsesLatest ?? usesLatestTag(origImageRef ?? ''))
-          : (origDocker?.webUsesLatest ?? usesLatestTag(origImageRef ?? ''));
-
-      if (origImageRef && origImageId && trackedLatest) {
-        const origSource = parseOfficialImage(origImageRef, component);
-        if (origSource) {
-          await this.engine
-            .tagImage(origImageId, origSource.repository, 'latest')
-            .catch(() => undefined);
-        }
-      }
-
       const previous = await this.engine.find(prevName);
       if (previous) {
+        if (origId) {
+          assert(
+            previous.Id === origId,
+            'OWNERSHIP_UNCERTAIN',
+            `The backup ${component} container does not match the original container identity.`,
+          );
+        }
         const current = await this.engine.find(liveName);
         if (current) {
+          assert(
+            createdIds[component] === current.Id,
+            'OWNERSHIP_UNCERTAIN',
+            `The live ${component} container was not created by this update job and will not be removed.`,
+          );
           await this.engine.stop(current.Id).catch(() => undefined);
           await this.engine.remove(current.Id);
         }
-        await this.engine.rename(prevName, liveName);
+        await this.engine.rename(previous.Id, liveName);
         await this.engine.restoreNetworks(
           previous,
-          savedNetworks ?? previous.NetworkSettings.Networks,
+          savedNetworks ?? previous.NetworkSettings?.Networks,
         );
       } else {
         const current = await this.engine.find(liveName);
@@ -1304,6 +1432,13 @@ export class DockerDeployment implements DeploymentAdapter {
           'DOCKER_NOT_FOUND',
           'The original container is missing and cannot be restored automatically.',
         );
+        if (origId) {
+          assert(
+            current.Id === origId,
+            'OWNERSHIP_UNCERTAIN',
+            `The live ${component} container does not match the original container identity.`,
+          );
+        }
         if (origImageId) {
           assert(
             current.Image === origImageId,
@@ -1313,7 +1448,7 @@ export class DockerDeployment implements DeploymentAdapter {
         }
         await this.engine.restoreNetworks(
           current,
-          savedNetworks ?? current.NetworkSettings.Networks,
+          savedNetworks ?? current.NetworkSettings?.Networks,
         );
       }
     }
@@ -1329,6 +1464,7 @@ export class DockerDeployment implements DeploymentAdapter {
     // retires them safely once the job reaches terminal `succeeded`.
     const backend = await this.engine.inspect(this.settings.backendName);
     const web = await this.engine.inspect(this.settings.webName);
+    const mutations = await this.readTagMutations(plan.view.planId);
     for (const change of plan.view.components.filter(
       (c) => c.action === 'update',
     )) {
@@ -1339,6 +1475,24 @@ export class DockerDeployment implements DeploymentAdapter {
       );
       if (!source) continue;
       const live = change.component === 'backend' ? backend : web;
+      const existingTag = await this.engine
+        .image(`${source.repository}:latest`)
+        .catch(() => null);
+      const previousId = existingTag?.Id ?? null;
+      if (previousId === live.Image) continue;
+      if (
+        !mutations.some(
+          (m) => m.repository === source.repository && m.tag === 'latest',
+        )
+      ) {
+        mutations.push({
+          repository: source.repository,
+          tag: 'latest',
+          previousId,
+          nextId: live.Image,
+        });
+        await atomicWrite(this.tagMutationsPath(plan.view.planId), mutations);
+      }
       await this.engine.tagImage(live.Image, source.repository, 'latest');
     }
     const next: Installation = {
@@ -1671,17 +1825,19 @@ export async function cleanupFinishedDockerWorkers(
           }
         }
       }
-      const removedPrepared = await fs
-        .rm(
-          join(
-            record.originalInstallation.stateDir,
-            `docker-prepared-${planPrefix}.json`,
-          ),
-          { force: true },
-        )
-        .then(() => true)
-        .catch(() => false);
-      if (!removedPrepared) complete = false;
+      for (const fileName of [
+        `docker-prepared-${planPrefix}.json`,
+        `docker-created-${planPrefix}.json`,
+        `docker-tags-${planPrefix}.json`,
+      ]) {
+        const removedFile = await fs
+          .rm(join(record.originalInstallation.stateDir, fileName), {
+            force: true,
+          })
+          .then(() => true)
+          .catch(() => false);
+        if (!removedFile) complete = false;
+      }
     }
     if (complete) {
       cleanedJobs?.add(jobId);

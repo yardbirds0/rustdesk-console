@@ -3,8 +3,8 @@ set -eu
 
 case " $* " in
   *" compose-bootstrap.mjs "*|*"/compose-bootstrap.mjs"*)
-    echo "Legacy standalone updater service (compose-bootstrap.mjs) has been retired. Remove the updater service from docker-compose.yml and mount /var/run/docker.sock + updater-state:/var/lib/rustdesk-console-updater on rustdesk-console instead." >&2
-    exit 1
+    umask 077
+    exec "$@"
     ;;
 esac
 

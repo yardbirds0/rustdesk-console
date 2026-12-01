@@ -1067,4 +1067,125 @@ describe('DockerDeployment end-to-end discovery, ACR update, and rollback', () =
       MaximumRetryCount: 10,
     });
   });
+
+  test('guards pre-shutdown identity, snapshot-consistent fingerprinting, and only restores :latest tags mutated by this job', async () => {
+    // 1. Fingerprint must reject if container ID/image changed after discovery (prevents old-version + new-fingerprint plans).
+    const discovered = await discoverDockerInstallation();
+    const deployment = new DockerDeployment(discovered.installation);
+    const liveWeb = findByRef('synology-rustdesk-console-web-1')!;
+    const origWebId = liveWeb.Id;
+    containers.delete(origWebId);
+    const recreatedWeb: DockerContainer = {
+      ...structuredClone(liveWeb),
+      Id: '9'.repeat(64),
+      Image: 'sha256:web-2.0.0',
+    };
+    containers.set(recreatedWeb.Id, recreatedWeb);
+    await expect(deployment.fingerprint()).rejects.toMatchObject({
+      code: 'INSTALLATION_DRIFT',
+    });
+
+    // 2. stopApplications must verify BOTH container IDs before stopping EITHER container.
+    const liveBackend = findByRef('synology-rustdesk-console-1')!;
+    await expect(deployment.stopApplications()).rejects.toMatchObject({
+      code: 'CONFIGURATION_DRIFT',
+    });
+    expect(liveBackend.State.Running).toBe(true);
+    expect(recreatedWeb.State.Running).toBe(true);
+
+    // Restore original web container for rollback :latest preservation test.
+    containers.delete(recreatedWeb.Id);
+    containers.set(origWebId, liveWeb);
+
+    // 3. Admin pre-pulled `:latest -> sha256:admin-prepulled` BEFORE an update that fails prior to commit().
+    //    Rollback must NOT overwrite the untouched `:latest` tag!
+    const backendRepo = `${DEFAULT_ACR_DOMAIN}/databk/rustdesk-console`;
+    const webRepo = `${DEFAULT_ACR_DOMAIN}/databk/rustdesk-console-web`;
+    const prepulledImg: DockerImage = {
+      Id: 'sha256:admin-prepulled',
+      RepoTags: [`${backendRepo}:latest`],
+      RepoDigests: [],
+      Config: {},
+    };
+    images.set('sha256:admin-prepulled', prepulledImg);
+    images.set(`${backendRepo}:latest`, prepulledImg);
+    latestTags.set(backendRepo, 'sha256:admin-prepulled');
+
+    failNewHealth = true;
+    const store = new UpdateStore(discovered.installation.stateDir);
+    await store.initialize();
+    activeStoreRef = store;
+    activeInstallationId = discovered.installation.installationId;
+    const fastDeployment = new DockerDeployment(
+      discovered.installation,
+      discovered.discoveryBlockers,
+      undefined,
+      async (url) => {
+        const res = await fetch(url);
+        if (!res.ok) throw new Error('500 broken');
+        return (await res.json()) as Health;
+      },
+      (component) =>
+        Promise.resolve(
+          component === 'backend' ? acrPlatformShaBackend : acrPlatformShaWeb,
+        ),
+    );
+    const realSetTimeout = global.setTimeout;
+    jest
+      .spyOn(global, 'setTimeout')
+      .mockImplementation((fn: (...args: unknown[]) => void, ms?: number) => {
+        return realSetTimeout(fn, ms === 2000 ? 5 : ms);
+      });
+    const planner = new Planner(
+      discovered.installation,
+      fastDeployment,
+      createBackupAdapter(discovered.installation.database),
+      mockCatalog(),
+      store,
+    );
+    const control = new UpdateControl(planner);
+    const planView = await planner.create();
+    const accepted = await control.accept(
+      {
+        planId: planView.planId,
+        idempotencyKey: 'bbbbbbbb-cccc-4ddd-8eee-ffffffffffff',
+        acknowledgeDowntime: true,
+      },
+      'admin',
+    );
+    await new UpdateWorker(planner).run(accepted.jobId);
+    const rolledBack = await store.job(accepted.jobId);
+    expect(rolledBack.view.status).toBe('rolled_back');
+    // Untouched admin pre-pulled `:latest` was preserved!
+    expect(latestTags.get(backendRepo)).toBe('sha256:admin-prepulled');
+
+    // 4. When commit() DOES mutate `:latest` from pre-pulled -> 1.1.0, rollback restores the true previous binding (pre-pulled),
+    //    NOT origImageId (1.0.0); and if an operator moves `:latest` afterward, rollback preserves the operator's move!
+    failNewHealth = false;
+    const preCommitPlan = await store.plan(planView.planId);
+    // Simulate commit() mutating backend :latest from admin-prepulled -> backend-1.1.0 (while live container is updated).
+    const backendLive = findByRef('synology-rustdesk-console-1')!;
+    const savedImg = backendLive.Image;
+    backendLive.Image = 'sha256:backend-1.1.0';
+    await fastDeployment.commit(preCommitPlan);
+    expect(latestTags.get(backendRepo)).toBe('sha256:backend-1.1.0');
+    backendLive.Image = savedImg;
+
+    // Restoring while `:latest` still points to backend-1.1.0 reverts it back to admin-prepulled (NOT backend-1.0.0)!
+    await fastDeployment.restoreDeployment(rolledBack);
+    expect(latestTags.get(backendRepo)).toBe('sha256:admin-prepulled');
+
+    // Now move `:latest` externally to sha256:operator-custom; restoreDeployment must NOT clobber it!
+    const customImg: DockerImage = {
+      Id: 'sha256:operator-custom',
+      RepoTags: [`${webRepo}:latest`],
+      RepoDigests: [],
+      Config: {},
+    };
+    images.set('sha256:operator-custom', customImg);
+    images.set(`${webRepo}:latest`, customImg);
+    latestTags.set(webRepo, 'sha256:operator-custom');
+    await fastDeployment.restoreDeployment(rolledBack);
+    expect(latestTags.get(webRepo)).toBe('sha256:operator-custom');
+  });
 });
