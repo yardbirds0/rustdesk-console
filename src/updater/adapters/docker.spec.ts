@@ -68,6 +68,7 @@ describe('DockerDeployment end-to-end discovery, ACR update, and rollback', () =
   let appServer: Server | null = null;
   let appPort = 0;
   let failNewHealth = false;
+  let daemonArch = 'x86_64';
   const savedEnv = { ...process.env };
 
   const containers = new Map<string, DockerContainer>();
@@ -110,6 +111,7 @@ describe('DockerDeployment end-to-end discovery, ACR update, and rollback', () =
     );
 
     failNewHealth = false;
+    daemonArch = 'x86_64';
     containers.clear();
     images.clear();
     latestTags.clear();
@@ -345,7 +347,7 @@ describe('DockerDeployment end-to-end discovery, ACR update, and rollback', () =
 
           if (req.method === 'GET' && url.pathname === '/info') {
             res.end(
-              JSON.stringify({ OSType: 'linux', Architecture: 'x86_64' }),
+              JSON.stringify({ OSType: 'linux', Architecture: daemonArch }),
             );
             return;
           }
@@ -601,11 +603,13 @@ describe('DockerDeployment end-to-end discovery, ACR update, and rollback', () =
     await fs.rm(root, { recursive: true, force: true });
   });
 
-  function mockCatalog(): Catalog {
+  function mockCatalog(arch: 'x64' | 'arm64' = 'x64'): Catalog {
     const mk = (component: 'backend' | 'web', version: string) => {
       const rel = testRelease(component, version);
       rel.sourceCommit = version === '1.1.0' ? commitV2 : commitV1;
       rel.manifest.sourceCommit = rel.sourceCommit;
+      rel.manifest.artifacts[0].platform.arch = arch;
+      rel.manifest.artifacts[0].name = `${component}-linux-${arch}`;
       if (version === '1.1.0') {
         rel.manifest.artifacts[0].sha256 = shaV2;
         rel.manifest.artifacts[0].url = `ghcr.io/${rel.manifest.repository}@sha256:${shaV2}`;
@@ -1194,5 +1198,705 @@ describe('DockerDeployment end-to-end discovery, ACR update, and rollback', () =
     await fastDeployment.restoreDeployment(rolledBack);
     expect(latestTags.get(backendRepo)).toBe('sha256:operator-custom');
     expect(webRepo).toBeTruthy();
+  });
+
+  test.each(['x64', 'arm64'] as const)(
+    'legacy 3-container Compose deployment (%s): discovers control vs backend, preserves installationId, emits LEGACY_UPDATER_CONTAINER notice, updates all 3 containers + override, and cleans up',
+    async (arch) => {
+      daemonArch = arch === 'arm64' ? 'aarch64' : 'x86_64';
+      const projectDir = join(root, `legacy-stack-${arch}`);
+      const legacyDataDir = join(projectDir, 'data');
+      const legacyStateDir = join(projectDir, 'updater-state');
+      const legacyIpcDir = join(projectDir, 'updater-ipc');
+      const legacyMaintDir = join(projectDir, 'updater-maintenance');
+      await fs.mkdir(join(legacyDataDir, 'avatars'), { recursive: true });
+      await fs.mkdir(legacyStateDir, { recursive: true, mode: 0o700 });
+      await fs.mkdir(legacyIpcDir, { recursive: true });
+      await fs.mkdir(legacyMaintDir, { recursive: true });
+      await fs.writeFile(
+        join(legacyDataDir, 'avatars', 'logo.png'),
+        'legacy-v1',
+      );
+      await execSql(
+        join(legacyDataDir, 'rustdesk-console.db'),
+        "PRAGMA journal_mode=WAL; CREATE TABLE kv(k TEXT PRIMARY KEY, v TEXT); INSERT INTO kv VALUES ('state', 'v1.0.0');",
+      );
+
+      const legacyInstallationId = randomUUID();
+      await fs.writeFile(
+        join(legacyStateDir, 'installation.json'),
+        JSON.stringify({
+          schemaVersion: 1,
+          installationId: legacyInstallationId,
+          stateDir: legacyStateDir,
+        }),
+      );
+      const overrideFile = join(projectDir, 'docker-compose.override.yml');
+      const initialOverride = JSON.stringify(
+        {
+          services: {
+            'rustdesk-console': {
+              image: `ghcr.io/databk/rustdesk-console@sha256:${'1'.repeat(64)}`,
+            },
+            'rustdesk-console-web': {
+              image: `ghcr.io/databk/rustdesk-console-web@sha256:${'2'.repeat(64)}`,
+            },
+            updater: {
+              image: `ghcr.io/databk/rustdesk-console@sha256:${'1'.repeat(64)}`,
+            },
+          },
+        },
+        null,
+        2,
+      );
+      await fs.writeFile(overrideFile, initialOverride, 'utf8');
+
+      // Register GHCR v2 images matching shaV2.
+      const ghcrBackendV2: DockerImage = {
+        Id: 'sha256:backend-1.1.0',
+        Config: {
+          Env: ['APP_VERSION=1.1.0', `SOURCE_COMMIT=${commitV2}`],
+          Labels: { 'org.opencontainers.image.revision': commitV2 },
+        },
+        RepoDigests: [`ghcr.io/databk/rustdesk-console@sha256:${shaV2}`],
+      };
+      const ghcrWebV2: DockerImage = {
+        Id: 'sha256:web-1.1.0',
+        Config: { Labels: { 'org.opencontainers.image.revision': commitV2 } },
+        RepoDigests: [`ghcr.io/databk/rustdesk-console-web@sha256:${shaV2}`],
+      };
+      images.set(
+        `ghcr.io/databk/rustdesk-console@sha256:${shaV2}`,
+        ghcrBackendV2,
+      );
+      images.set(
+        `ghcr.io/databk/rustdesk-console-web@sha256:${shaV2}`,
+        ghcrWebV2,
+      );
+
+      // Reconfigure backend & web to 1.12.x 3-container layout (backend does NOT mount docker.sock!).
+      const backend = findByRef('synology-rustdesk-console-1')!;
+      const web = findByRef('synology-rustdesk-console-web-1')!;
+      backend.Config.Image = `ghcr.io/databk/rustdesk-console@sha256:${'1'.repeat(64)}`;
+      backend.Config.Env = [
+        `PORT=${appPort}`,
+        'DATA_DIR=/data',
+        'DB_TYPE=sqlite',
+        'SYSTEM_UPDATE_SOCKET=/run/rustdesk-console-updater/control.sock',
+        'SYSTEM_UPDATE_MAINTENANCE_FILE=/var/lib/rustdesk-console-maintenance/maintenance.json',
+      ];
+      backend.Mounts = [
+        {
+          Type: 'bind',
+          Source: legacyDataDir,
+          Destination: '/data',
+          RW: true,
+        },
+        {
+          Type: 'bind',
+          Source: legacyIpcDir,
+          Destination: '/run/rustdesk-console-updater',
+          RW: false,
+        },
+        {
+          Type: 'bind',
+          Source: legacyMaintDir,
+          Destination: '/var/lib/rustdesk-console-maintenance',
+          RW: false,
+        },
+      ];
+      web.Config.Image = `ghcr.io/databk/rustdesk-console-web@sha256:${'2'.repeat(64)}`;
+
+      const updaterId = '3'.repeat(64);
+      const helperSocketPath =
+        process.platform === 'win32'
+          ? `\\\\.\\pipe\\console-3c-helper-${randomUUID()}`
+          : join(legacyIpcDir, 'control.sock');
+      containers.set(updaterId, {
+        Id: updaterId,
+        Name: '/synology-updater-1',
+        Image: 'sha256:backend-1.0.0',
+        State: { Running: true },
+        Config: {
+          Hostname: updaterId.slice(0, 12),
+          Image: `ghcr.io/databk/rustdesk-console@sha256:${'1'.repeat(64)}`,
+          Cmd: ['node', '/app/deployment/compose-bootstrap.mjs'],
+          Env: [
+            'SYSTEM_UPDATE_ROLE=updater',
+            `SYSTEM_UPDATE_COMPOSE_ROOT=${projectDir}`,
+            `SYSTEM_UPDATE_INSTALLATION=${join(legacyStateDir, 'installation.json')}`,
+            `SYSTEM_UPDATE_SOCKET=${helperSocketPath}`,
+            `SYSTEM_UPDATE_MAINTENANCE_FILE=${join(legacyMaintDir, 'maintenance.json')}`,
+            'SYSTEM_UPDATE_SOCKET_GID=1000',
+          ],
+          Labels: {
+            'com.docker.compose.project': 'synology',
+            'com.docker.compose.service': 'updater',
+            'com.docker.compose.project.working_dir': projectDir,
+            'com.docker.compose.project.config_files': `${join(projectDir, 'docker-compose.yml')},${overrideFile}`,
+          },
+        },
+        HostConfig: { RestartPolicy: { Name: 'unless-stopped' } },
+        Mounts: [
+          {
+            Type: 'bind',
+            Source: '/var/run/docker.sock',
+            Destination: '/var/run/docker.sock',
+            RW: true,
+          },
+          {
+            Type: 'bind',
+            Source: projectDir,
+            Destination: '/install',
+            RW: true,
+          },
+          {
+            Type: 'bind',
+            Source: projectDir,
+            Destination: projectDir,
+            RW: true,
+          },
+        ],
+        NetworkSettings: {
+          Networks: {
+            synology_default: {
+              IPAddress: '127.0.0.1',
+              Aliases: ['updater', updaterId.slice(0, 12)],
+            },
+          },
+        },
+      });
+
+      // Real control.sock IPC server reflecting live updater container's image version!
+      let activeJobIdRef: string | null = null;
+      const helperServer = createServer((req, res) => {
+        const chunks: Buffer[] = [];
+        req.on('data', (c: Buffer) => chunks.push(c));
+        req.on('end', () => {
+          const liveUpdater = findByRef('synology-updater-1');
+          const ver =
+            liveUpdater?.Image === 'sha256:backend-1.1.0' ? '1.1.0' : '1.0.0';
+          const sha = ver === '1.1.0' ? commitV2 : commitV1;
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              protocolVersion: 1,
+              installationId: legacyInstallationId,
+              activeJobId: activeJobIdRef,
+              version: ver,
+              sourceCommit: sha,
+              ready: Boolean(liveUpdater?.State.Running),
+            }),
+          );
+        });
+      });
+      await new Promise<void>((r) => helperServer.listen(helperSocketPath, r));
+
+      try {
+        process.env.DOCKER_CONTAINER_ID = updaterId;
+        process.env.SYSTEM_UPDATE_ROLE = 'updater';
+        process.env.SYSTEM_UPDATE_COMPOSE_ROOT = projectDir;
+        process.env.SYSTEM_UPDATE_SOCKET = helperSocketPath;
+        delete process.env.SYSTEM_UPDATE_ROOT;
+        delete process.env.DATA_DIR;
+
+        const discovered = await discoverDockerInstallation({
+          ipcDir: legacyIpcDir,
+        });
+        expect(discovered.discoveryBlockers).toEqual([]);
+        expect(discovered.installation.installationId).toBe(
+          legacyInstallationId,
+        );
+        expect(discovered.installation.platform.arch).toBe(arch);
+        expect(discovered.installation.dataDir).toBe(legacyDataDir);
+        expect(discovered.installation.stateDir).toBe(legacyStateDir);
+        expect(discovered.installation.docker?.updaterName).toBe(
+          'synology-updater-1',
+        );
+        expect(discovered.installation.docker?.overrideFile).toBe(overrideFile);
+        expect(discovered.installation.docker?.composeServices).toEqual({
+          backend: 'rustdesk-console',
+          web: 'rustdesk-console-web',
+          updater: 'updater',
+        });
+        expect(() =>
+          validateInstallation(discovered.installation),
+        ).not.toThrow();
+
+        const store = new UpdateStore(discovered.installation.stateDir);
+        await store.initialize();
+        const deployment = new DockerDeployment(
+          discovered.installation,
+          discovered.discoveryBlockers,
+        );
+        const planner = new Planner(
+          discovered.installation,
+          deployment,
+          createBackupAdapter(discovered.installation.database),
+          mockCatalog(arch),
+          store,
+        );
+        const caps = await planner.capabilities();
+        expect(caps.supported).toBe(true);
+        expect(caps.ready).toBe(true);
+        expect(caps.notices).toEqual([
+          expect.objectContaining({ code: 'LEGACY_UPDATER_CONTAINER' }),
+        ]);
+
+        const control = new UpdateControl(planner);
+        const plan = await planner.create();
+        expect(plan.executable).toBe(true);
+        const accepted = await control.accept(
+          {
+            planId: plan.planId,
+            idempotencyKey: randomUUID(),
+            acknowledgeDowntime: true,
+          },
+          'admin-legacy',
+        );
+        activeJobIdRef = accepted.jobId;
+
+        const worker = findByRef(`rustdesk-console-update-${accepted.jobId}`)!;
+        expect(worker).toBeDefined();
+        expect(worker.Image).toBe('sha256:backend-1.0.0');
+        expect(worker.Config.Env).toContain(
+          `SYSTEM_UPDATE_SOCKET=${helperSocketPath}`,
+        );
+        expect(worker.Config.Env).toContain(`DATA_DIR=${legacyDataDir}`);
+        expect(worker.HostConfig.Mounts).toContainEqual(
+          expect.objectContaining({
+            Type: 'bind',
+            Source: projectDir,
+            Target: projectDir,
+            ReadOnly: false,
+          }),
+        );
+
+        process.env.DOCKER_CONTAINER_ID = worker.Id;
+        await new UpdateWorker(planner).run(accepted.jobId);
+
+        const done = await store.job(accepted.jobId);
+        expect(done.view.status).toBe('succeeded');
+
+        // All 3 containers upgraded to verified 1.1.0 image!
+        expect(findByRef('synology-rustdesk-console-1')?.Image).toBe(
+          'sha256:backend-1.1.0',
+        );
+        expect(findByRef('synology-rustdesk-console-web-1')?.Image).toBe(
+          'sha256:web-1.1.0',
+        );
+        expect(findByRef('synology-updater-1')?.Image).toBe(
+          'sha256:backend-1.1.0',
+        );
+        expect(findByRef('synology-updater-1')?.State.Running).toBe(true);
+
+        // docker-compose.override.yml updated with verified digests for all 3 services so `docker compose up -d` never downgrades!
+        const updatedOverride = JSON.parse(
+          await fs.readFile(overrideFile, 'utf8'),
+        ) as { services: Record<string, { image: string }> };
+        expect(updatedOverride).toEqual({
+          services: {
+            'rustdesk-console': {
+              image: `ghcr.io/databk/rustdesk-console@sha256:${shaV2}`,
+            },
+            'rustdesk-console-web': {
+              image: `ghcr.io/databk/rustdesk-console-web@sha256:${shaV2}`,
+            },
+            updater: {
+              image: `ghcr.io/databk/rustdesk-console@sha256:${shaV2}`,
+            },
+          },
+        });
+
+        // Cleanup removes worker, all 3 `-previous-` containers, and override backup journal!
+        worker.State.Running = false;
+        const planPrefix = plan.planId.slice(0, 12);
+        expect(
+          findByRef(`synology-updater-1-previous-${planPrefix}`),
+        ).toBeDefined();
+        const cleaned = new Set<string>();
+        await cleanupFinishedDockerWorkers(
+          new DockerEngine(process.env.DOCKER_SOCKET!),
+          store,
+          legacyInstallationId,
+          cleaned,
+        );
+        expect(cleaned.has(accepted.jobId)).toBe(true);
+        expect(
+          findByRef(`rustdesk-console-update-${accepted.jobId}`),
+        ).toBeUndefined();
+        expect(
+          findByRef(`synology-rustdesk-console-1-previous-${planPrefix}`),
+        ).toBeUndefined();
+        expect(
+          findByRef(`synology-rustdesk-console-web-1-previous-${planPrefix}`),
+        ).toBeUndefined();
+        expect(
+          findByRef(`synology-updater-1-previous-${planPrefix}`),
+        ).toBeUndefined();
+        await expect(
+          fs.stat(join(legacyStateDir, `docker-override-${planPrefix}.json`)),
+        ).rejects.toMatchObject({ code: 'ENOENT' });
+      } finally {
+        await new Promise<void>((r) => helperServer.close(() => r()));
+      }
+    },
+  );
+
+  test('legacy 3-container Compose deployment rolls back backend, web, updater, data, and docker-compose.override.yml on failure after helper/override update', async () => {
+    const projectDir = join(root, 'legacy-rollback');
+    const legacyDataDir = join(projectDir, 'data');
+    const legacyStateDir = join(projectDir, 'updater-state');
+    const legacyIpcDir = join(projectDir, 'updater-ipc');
+    const legacyMaintDir = join(projectDir, 'updater-maintenance');
+    await fs.mkdir(join(legacyDataDir, 'avatars'), { recursive: true });
+    await fs.mkdir(legacyStateDir, { recursive: true, mode: 0o700 });
+    await fs.mkdir(legacyIpcDir, { recursive: true });
+    await fs.mkdir(legacyMaintDir, { recursive: true });
+    await fs.writeFile(join(legacyDataDir, 'avatars', 'logo.png'), 'legacy-v1');
+    await execSql(
+      join(legacyDataDir, 'rustdesk-console.db'),
+      "PRAGMA journal_mode=WAL; CREATE TABLE kv(k TEXT PRIMARY KEY, v TEXT); INSERT INTO kv VALUES ('state', 'v1.0.0');",
+    );
+
+    const legacyInstallationId = randomUUID();
+    await fs.writeFile(
+      join(legacyStateDir, 'installation.json'),
+      JSON.stringify({
+        schemaVersion: 1,
+        installationId: legacyInstallationId,
+        stateDir: legacyStateDir,
+      }),
+    );
+    const overrideFile = join(projectDir, 'docker-compose.override.yml');
+    const initialOverride = JSON.stringify(
+      {
+        services: {
+          'rustdesk-console': {
+            image: `ghcr.io/databk/rustdesk-console@sha256:${'1'.repeat(64)}`,
+          },
+          'rustdesk-console-web': {
+            image: `ghcr.io/databk/rustdesk-console-web@sha256:${'2'.repeat(64)}`,
+          },
+          updater: {
+            image: `ghcr.io/databk/rustdesk-console@sha256:${'1'.repeat(64)}`,
+          },
+        },
+      },
+      null,
+      2,
+    );
+    await fs.writeFile(overrideFile, initialOverride, 'utf8');
+
+    images.set(`ghcr.io/databk/rustdesk-console@sha256:${shaV2}`, {
+      Id: 'sha256:backend-1.1.0',
+      Config: { Env: ['APP_VERSION=1.1.0', `SOURCE_COMMIT=${commitV2}`] },
+      RepoDigests: [`ghcr.io/databk/rustdesk-console@sha256:${shaV2}`],
+    });
+    images.set(`ghcr.io/databk/rustdesk-console-web@sha256:${shaV2}`, {
+      Id: 'sha256:web-1.1.0',
+      Config: {},
+      RepoDigests: [`ghcr.io/databk/rustdesk-console-web@sha256:${shaV2}`],
+    });
+
+    const backend = findByRef('synology-rustdesk-console-1')!;
+    const web = findByRef('synology-rustdesk-console-web-1')!;
+    const origBackendId = backend.Id;
+    const origWebId = web.Id;
+    backend.Config.Image = `ghcr.io/databk/rustdesk-console@sha256:${'1'.repeat(64)}`;
+    backend.Config.Env = [
+      `PORT=${appPort}`,
+      'DATA_DIR=/data',
+      'DB_TYPE=sqlite',
+    ];
+    backend.Mounts = [
+      { Type: 'bind', Source: legacyDataDir, Destination: '/data', RW: true },
+    ];
+    web.Config.Image = `ghcr.io/databk/rustdesk-console-web@sha256:${'2'.repeat(64)}`;
+
+    const updaterId = '4'.repeat(64);
+    const helperSocketPath =
+      process.platform === 'win32'
+        ? `\\\\.\\pipe\\console-3c-rb-${randomUUID()}`
+        : join(legacyIpcDir, 'control.sock');
+    containers.set(updaterId, {
+      Id: updaterId,
+      Name: '/synology-updater-1',
+      Image: 'sha256:backend-1.0.0',
+      State: { Running: true },
+      Config: {
+        Hostname: updaterId.slice(0, 12),
+        Image: `ghcr.io/databk/rustdesk-console@sha256:${'1'.repeat(64)}`,
+        Cmd: ['node', '/app/deployment/compose-bootstrap.mjs'],
+        Env: [
+          'SYSTEM_UPDATE_ROLE=updater',
+          `SYSTEM_UPDATE_COMPOSE_ROOT=${projectDir}`,
+          `SYSTEM_UPDATE_SOCKET=${helperSocketPath}`,
+          `SYSTEM_UPDATE_MAINTENANCE_FILE=${join(legacyMaintDir, 'maintenance.json')}`,
+        ],
+        Labels: {
+          'com.docker.compose.project': 'synology',
+          'com.docker.compose.service': 'updater',
+          'com.docker.compose.project.config_files': `${join(projectDir, 'docker-compose.yml')},${overrideFile}`,
+        },
+      },
+      HostConfig: {},
+      Mounts: [
+        {
+          Type: 'bind',
+          Source: '/var/run/docker.sock',
+          Destination: '/var/run/docker.sock',
+          RW: true,
+        },
+        { Type: 'bind', Source: projectDir, Destination: projectDir, RW: true },
+      ],
+      NetworkSettings: {
+        Networks: {
+          synology_default: {
+            IPAddress: '127.0.0.1',
+            Aliases: ['updater'],
+          },
+        },
+      },
+    });
+
+    let activeJobIdRef: string | null = null;
+    const helperServer = createServer((_req, res) => {
+      const liveUpdater = findByRef('synology-updater-1');
+      const ver =
+        liveUpdater?.Image === 'sha256:backend-1.1.0' ? '1.1.0' : '1.0.0';
+      const sha = ver === '1.1.0' ? commitV2 : commitV1;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          protocolVersion: 1,
+          installationId: legacyInstallationId,
+          activeJobId: activeJobIdRef,
+          version: ver,
+          sourceCommit: sha,
+          ready: Boolean(liveUpdater?.State.Running),
+        }),
+      );
+    });
+    await new Promise<void>((r) => helperServer.listen(helperSocketPath, r));
+
+    try {
+      process.env.DOCKER_CONTAINER_ID = updaterId;
+      process.env.SYSTEM_UPDATE_ROLE = 'updater';
+      process.env.SYSTEM_UPDATE_COMPOSE_ROOT = projectDir;
+      process.env.SYSTEM_UPDATE_SOCKET = helperSocketPath;
+      delete process.env.SYSTEM_UPDATE_ROOT;
+      delete process.env.DATA_DIR;
+
+      const discovered = await discoverDockerInstallation({
+        ipcDir: legacyIpcDir,
+      });
+      expect(discovered.discoveryBlockers).toEqual([]);
+
+      const store = new UpdateStore(discovered.installation.stateDir);
+      await store.initialize();
+      const deployment = new DockerDeployment(
+        discovered.installation,
+        discovered.discoveryBlockers,
+      );
+      // Simulate failure right after commit() writes docker-compose.override.yml (before commit_decided).
+      const origCommit = deployment.commit.bind(deployment);
+      jest.spyOn(deployment, 'commit').mockImplementation(async (p) => {
+        await origCommit(p);
+        await execSql(
+          join(legacyDataDir, 'rustdesk-console.db'),
+          "UPDATE kv SET v = 'mutated-by-1.1.0' WHERE k = 'state';",
+        );
+        throw new Error('simulated failure before commit_decided');
+      });
+
+      const planner = new Planner(
+        discovered.installation,
+        deployment,
+        createBackupAdapter(discovered.installation.database),
+        mockCatalog('x64'),
+        store,
+      );
+      const control = new UpdateControl(planner);
+      const plan = await planner.create();
+      const accepted = await control.accept(
+        {
+          planId: plan.planId,
+          idempotencyKey: randomUUID(),
+          acknowledgeDowntime: true,
+        },
+        'admin-legacy',
+      );
+      activeJobIdRef = accepted.jobId;
+
+      const worker = findByRef(`rustdesk-console-update-${accepted.jobId}`)!;
+      process.env.DOCKER_CONTAINER_ID = worker.Id;
+      await new UpdateWorker(planner).run(accepted.jobId);
+
+      const done = await store.job(accepted.jobId);
+      expect(done.view.status).toBe('rolled_back');
+
+      // All 3 original containers restored & running!
+      expect(findByRef('synology-rustdesk-console-1')?.Id).toBe(origBackendId);
+      expect(findByRef('synology-rustdesk-console-1')?.Image).toBe(
+        'sha256:backend-1.0.0',
+      );
+      expect(findByRef('synology-rustdesk-console-web-1')?.Id).toBe(origWebId);
+      expect(findByRef('synology-rustdesk-console-web-1')?.Image).toBe(
+        'sha256:web-1.0.0',
+      );
+      expect(findByRef('synology-updater-1')?.Id).toBe(updaterId);
+      expect(findByRef('synology-updater-1')?.Image).toBe(
+        'sha256:backend-1.0.0',
+      );
+      expect(findByRef('synology-updater-1')?.State.Running).toBe(true);
+
+      // Database and docker-compose.override.yml restored byte-for-byte!
+      expect(
+        await queryVal(
+          join(legacyDataDir, 'rustdesk-console.db'),
+          "SELECT v FROM kv WHERE k = 'state'",
+        ),
+      ).toBe('v1.0.0');
+      expect(await fs.readFile(overrideFile, 'utf8')).toBe(initialOverride);
+    } finally {
+      await new Promise<void>((r) => helperServer.close(() => r()));
+    }
+  });
+
+  test('legacy 3-container discovery blocks diverged/nightly updater builds and refuses to overwrite user-authored or unlisted override files', async () => {
+    const projectDir = join(root, 'legacy-guards');
+    const legacyDataDir = join(projectDir, 'data');
+    const legacyStateDir = join(projectDir, 'updater-state');
+    const legacyIpcDir = join(projectDir, 'updater-ipc');
+    const legacyMaintDir = join(projectDir, 'updater-maintenance');
+    await fs.mkdir(legacyDataDir, { recursive: true });
+    await fs.mkdir(legacyStateDir, { recursive: true, mode: 0o700 });
+    await fs.mkdir(legacyIpcDir, { recursive: true });
+    await fs.mkdir(legacyMaintDir, { recursive: true });
+    const overrideFile = join(projectDir, 'docker-compose.override.yml');
+    // User-authored override with custom ports must NEVER be adopted as managed.
+    await fs.writeFile(
+      overrideFile,
+      JSON.stringify({
+        services: {
+          'rustdesk-console-web': {
+            image: `ghcr.io/databk/rustdesk-console-web@sha256:${'2'.repeat(64)}`,
+            ports: ['8080:80'],
+          },
+        },
+      }),
+      'utf8',
+    );
+
+    const backend = findByRef('synology-rustdesk-console-1')!;
+    const web = findByRef('synology-rustdesk-console-web-1')!;
+    backend.Config.Image = `ghcr.io/databk/rustdesk-console@sha256:${'1'.repeat(64)}`;
+    backend.Config.Env = [
+      `PORT=${appPort}`,
+      'DATA_DIR=/data',
+      'DB_TYPE=sqlite',
+    ];
+    backend.Mounts = [
+      { Type: 'bind', Source: legacyDataDir, Destination: '/data', RW: true },
+    ];
+    web.Config.Image = `ghcr.io/databk/rustdesk-console-web@sha256:${'2'.repeat(64)}`;
+
+    const updaterId = '5'.repeat(64);
+    const updaterContainer: DockerContainer = {
+      Id: updaterId,
+      Name: '/synology-updater-1',
+      Image: 'sha256:backend-1.0.0',
+      State: { Running: true },
+      Config: {
+        Hostname: updaterId.slice(0, 12),
+        Image: `ghcr.io/databk/rustdesk-console@sha256:${'1'.repeat(64)}`,
+        Env: [
+          'SYSTEM_UPDATE_ROLE=updater',
+          `SYSTEM_UPDATE_COMPOSE_ROOT=${projectDir}`,
+        ],
+        Labels: {
+          'com.docker.compose.project': 'synology',
+          'com.docker.compose.service': 'updater',
+          'com.docker.compose.project.config_files': `${join(projectDir, 'docker-compose.yml')},${overrideFile}`,
+        },
+      },
+      HostConfig: {},
+      Mounts: [
+        {
+          Type: 'bind',
+          Source: '/var/run/docker.sock',
+          Destination: '/var/run/docker.sock',
+          RW: true,
+        },
+        { Type: 'bind', Source: projectDir, Destination: projectDir, RW: true },
+      ],
+      NetworkSettings: {
+        Networks: {
+          synology_default: { IPAddress: '127.0.0.1' },
+        },
+      },
+    };
+    containers.set(updaterId, updaterContainer);
+
+    process.env.DOCKER_CONTAINER_ID = updaterId;
+    process.env.SYSTEM_UPDATE_ROLE = 'updater';
+    process.env.SYSTEM_UPDATE_COMPOSE_ROOT = projectDir;
+    delete process.env.SYSTEM_UPDATE_ROOT;
+    delete process.env.DATA_DIR;
+
+    // 1. User-authored override with extra keys is NOT adopted (`overrideFile === undefined`).
+    const userOverrideDisc = await discoverDockerInstallation({
+      ipcDir: legacyIpcDir,
+    });
+    expect(userOverrideDisc.discoveryBlockers).toEqual([]);
+    expect(userOverrideDisc.installation.docker?.overrideFile).toBeUndefined();
+
+    // 2. Managed image-only override NOT listed in explicit config_files is also NOT adopted.
+    await fs.writeFile(
+      overrideFile,
+      JSON.stringify({
+        services: {
+          'rustdesk-console': {
+            image: `ghcr.io/databk/rustdesk-console@sha256:${'1'.repeat(64)}`,
+          },
+          'rustdesk-console-web': {
+            image: `ghcr.io/databk/rustdesk-console-web@sha256:${'2'.repeat(64)}`,
+          },
+          updater: {
+            image: `ghcr.io/databk/rustdesk-console@sha256:${'1'.repeat(64)}`,
+          },
+        },
+      }),
+      'utf8',
+    );
+    updaterContainer.Config.Labels!['com.docker.compose.project.config_files'] =
+      join(projectDir, 'docker-compose.yml');
+    const unlistedDisc = await discoverDockerInstallation({
+      ipcDir: legacyIpcDir,
+    });
+    expect(unlistedDisc.installation.docker?.overrideFile).toBeUndefined();
+
+    // 3. Diverged updater release (1.0.1 vs backend 1.0.0) blocks with INSTALLATION_DRIFT.
+    jest.spyOn(buildInfoModule, 'readBuildInfo').mockReturnValue({
+      version: '1.0.1',
+      sourceCommit: commitV2,
+      ready: true,
+    });
+    const diverged = await discoverDockerInstallation({ ipcDir: legacyIpcDir });
+    expect(diverged.discoveryBlockers.map((b) => b.code)).toContain(
+      'INSTALLATION_DRIFT',
+    );
+
+    // 4. Nightly/dev updater build blocks with INSTALLATION_VERSION_UNSUPPORTED.
+    jest.spyOn(buildInfoModule, 'readBuildInfo').mockReturnValue({
+      version: '0.0.0-nightly.20261201',
+      sourceCommit: commitV1,
+      ready: false,
+    });
+    const nightly = await discoverDockerInstallation({ ipcDir: legacyIpcDir });
+    expect(nightly.discoveryBlockers.map((b) => b.code)).toContain(
+      'INSTALLATION_VERSION_UNSUPPORTED',
+    );
   });
 });

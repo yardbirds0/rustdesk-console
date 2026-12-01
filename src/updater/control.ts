@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { createServer, Server } from 'node:http';
 import { promises as fs } from 'node:fs';
-import { dirname, resolve } from 'node:path';
+import { basename, dirname, resolve } from 'node:path';
 import { CreateJobRequest, CreateJobResponse, JobRecord } from './contracts';
 import { Planner } from './planner';
 import { assert, safeError } from './errors';
@@ -66,6 +66,11 @@ export class UpdateControl {
         jobs.every(terminal),
         'JOB_ACTIVE',
         'Another update or recovery is already active.',
+      );
+      assert(
+        jobs.every((job) => job.view.planId !== body.planId),
+        'PLAN_ALREADY_USED',
+        'This update plan has already been executed. Preview the update again.',
       );
       const plan = await planner.store.plan(body.planId);
       await planner.revalidate(plan);
@@ -245,9 +250,40 @@ export class UpdateControl {
         'IPC_GROUP_MISSING',
         'The managed application group must be configured for the private updater socket.',
       );
-      await fs.mkdir(dirname(socketPath), { recursive: true, mode: 0o750 });
-      await fs.chown(dirname(socketPath), 0, gid);
-      await fs.chmod(dirname(socketPath), 0o750);
+      const parent = dirname(socketPath);
+      const resolvedParent = resolve(parent);
+      const isDedicatedDir =
+        resolvedParent === '/run/rustdesk-console-updater' ||
+        basename(resolvedParent) === 'updater-ipc';
+      let existed = false;
+      try {
+        const stat = await fs.lstat(parent);
+        existed = true;
+        assert(
+          stat.isDirectory() && !stat.isSymbolicLink(),
+          'IPC_PARENT_UNSAFE',
+          'The updater socket parent directory must be a non-symlink directory.',
+        );
+        if (!isDedicatedDir) {
+          const mode = stat.mode & 0o7777;
+          const groupOrWorldTraversable =
+            (mode & 0o001) !== 0 || (stat.gid === gid && (mode & 0o010) !== 0);
+          assert(
+            stat.uid === 0 &&
+              groupOrWorldTraversable &&
+              ((mode & 0o022) === 0 || (mode & 0o1000) !== 0),
+            'IPC_PARENT_UNSAFE',
+            'The custom updater socket parent directory must be a root-owned, traversable protected or sticky directory.',
+          );
+        }
+      } catch (error: unknown) {
+        if (!missing(error)) throw error;
+      }
+      if (!existed || isDedicatedDir) {
+        await fs.mkdir(parent, { recursive: true, mode: 0o750 });
+        await fs.chown(parent, 0, gid);
+        await fs.chmod(parent, 0o750);
+      }
     }
     try {
       await fs.unlink(socketPath);

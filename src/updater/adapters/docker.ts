@@ -1,6 +1,14 @@
 import { randomUUID } from 'node:crypto';
 import { promises as fs, readFileSync } from 'node:fs';
-import { isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
+import {
+  dirname,
+  isAbsolute,
+  join,
+  posix,
+  relative,
+  resolve,
+  sep,
+} from 'node:path';
 import {
   Blocker,
   Component,
@@ -21,7 +29,13 @@ import { assertProtectedStateDir, validateInstallation } from '../installation';
 import { atomicWrite, atomicWriteText, digest, missing, readJson } from '../io';
 import { STABLE_VERSION } from '../manifest';
 import { terminal, UpdateStore, UUID } from '../store';
-import { canonical, HealthReader, readHealth, verifyHealth } from './common';
+import {
+  canonical,
+  HealthReader,
+  readHealth,
+  verifyHealth,
+  verifyHelper,
+} from './common';
 import {
   containerFingerprint,
   DockerContainer,
@@ -318,15 +332,253 @@ function isHelperOrBackupContainer(
   return (names ?? []).some((n) => /-previous-[0-9a-f-]{8,}$/i.test(n));
 }
 
-function selectUniqueWebMatch(
+function selectUniqueContainerMatch(
   matches: DockerContainer[],
+  ambiguousCode: string,
   ambiguousMessage: string,
 ): DockerContainer | null {
   if (matches.length === 0) return null;
   if (matches.length === 1) return matches[0];
   const running = matches.filter((c) => c.State.Running);
   if (running.length === 1) return running[0];
-  throw new UpdateError('DEPLOYMENT_WEB_AMBIGUOUS', ambiguousMessage);
+  throw new UpdateError(ambiguousCode, ambiguousMessage);
+}
+
+const LEGACY_OVERRIDE_NAMES = [
+  'compose.override.yml',
+  'compose.override.yaml',
+  'docker-compose.override.yml',
+  'docker-compose.override.yaml',
+];
+
+async function isRegularFile(filePath: string): Promise<boolean> {
+  try {
+    const stat = await fs.lstat(filePath);
+    return stat.isFile() && !stat.isSymbolicLink();
+  } catch {
+    return false;
+  }
+}
+
+async function isManagedImageOnlyOverride(
+  filePath: string,
+  allowedServices: ReadonlySet<string>,
+): Promise<boolean> {
+  if (!(await isRegularFile(filePath))) return false;
+  try {
+    const raw = await fs.readFile(filePath, 'utf8');
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return false;
+    }
+    const topKeys = Object.keys(parsed);
+    if (topKeys.length !== 1 || topKeys[0] !== 'services') return false;
+    const services = (parsed as { services: unknown }).services;
+    if (!services || typeof services !== 'object' || Array.isArray(services)) {
+      return false;
+    }
+    const entries = Object.entries(services as Record<string, unknown>);
+    if (entries.length === 0) return false;
+    return entries.every(([svcName, svcDef]) => {
+      if (!allowedServices.has(svcName)) return false;
+      if (!svcDef || typeof svcDef !== 'object' || Array.isArray(svcDef)) {
+        return false;
+      }
+      const svcKeys = Object.keys(svcDef);
+      const image = (svcDef as { image?: unknown }).image;
+      return (
+        svcKeys.length === 1 &&
+        svcKeys[0] === 'image' &&
+        typeof image === 'string' &&
+        image.trim().length > 0
+      );
+    });
+  } catch {
+    return false;
+  }
+}
+
+async function detectLegacyOverrideFile(
+  control: DockerContainer,
+  composeRoot: string,
+  allowedServices: ReadonlySet<string>,
+): Promise<string | undefined> {
+  const normalizedRoot = normalizePosixPath(composeRoot);
+  const recorded =
+    control.Config.Labels?.['com.docker.compose.project.config_files'];
+  if (recorded && recorded.trim().length > 0) {
+    const files = recorded
+      .split(',')
+      .map((entry) => entry.trim())
+      .filter(Boolean);
+    for (const entry of [...files].reverse()) {
+      const normalizedEntry = normalizePosixPath(entry);
+      const base = posix.basename(normalizedEntry);
+      if (!LEGACY_OVERRIDE_NAMES.includes(base)) continue;
+      if (
+        posix.isAbsolute(entry) &&
+        posix.dirname(normalizedEntry) !== normalizedRoot
+      ) {
+        continue;
+      }
+      const candidate = join(composeRoot, base);
+      if (await isManagedImageOnlyOverride(candidate, allowedServices)) {
+        return candidate;
+      }
+    }
+    // When Compose recorded explicit config_files without a managed override,
+    // do not adopt an unrelated override file from the directory.
+    return undefined;
+  }
+  for (const name of LEGACY_OVERRIDE_NAMES) {
+    const candidate = join(composeRoot, name);
+    if (await isManagedImageOnlyOverride(candidate, allowedServices)) {
+      return candidate;
+    }
+  }
+  return undefined;
+}
+
+function resolveDataDirInControl(
+  control: DockerContainer,
+  backend: DockerContainer,
+  backendDataDir: string,
+  composeRoot: string,
+): string | null {
+  const backendMount = findCoveringMount(backend.Mounts ?? [], backendDataDir);
+  if (!backendMount || !backendMount.RW) return null;
+  const subRel = posix.relative(
+    normalizePosixPath(backendMount.Destination),
+    normalizePosixPath(backendDataDir),
+  );
+  if (backendMount.Type === 'bind' && backendMount.Source) {
+    const hostDataPath = subRel
+      ? posix.join(normalizePosixPath(backendMount.Source), subRel)
+      : normalizePosixPath(backendMount.Source);
+    const normalizedRoot = normalizePosixPath(composeRoot);
+    let best: DockerContainer['Mounts'][number] | undefined;
+    let bestPreferred = false;
+    let bestLen = 0;
+    for (const mount of control.Mounts ?? []) {
+      if (mount.Type !== 'bind' || !mount.RW || !mount.Source) continue;
+      const src = normalizePosixPath(mount.Source);
+      if (hostDataPath !== src && !hostDataPath.startsWith(`${src}/`)) continue;
+      const dest = normalizePosixPath(mount.Destination);
+      const preferred =
+        dest === normalizedRoot || dest.startsWith(`${normalizedRoot}/`);
+      if (
+        !best ||
+        (preferred && !bestPreferred) ||
+        (preferred === bestPreferred && src.length > bestLen)
+      ) {
+        best = mount;
+        bestPreferred = preferred;
+        bestLen = src.length;
+      }
+    }
+    if (!best) return null;
+    const controlRel = posix.relative(
+      normalizePosixPath(best.Source),
+      hostDataPath,
+    );
+    return controlRel
+      ? resolve(best.Destination, ...controlRel.split('/'))
+      : resolve(best.Destination);
+  }
+  if (backendMount.Type === 'volume' && backendMount.Name) {
+    const match = (control.Mounts ?? []).find(
+      (mount) =>
+        mount.Type === 'volume' && mount.RW && mount.Name === backendMount.Name,
+    );
+    if (!match) return null;
+    return subRel
+      ? resolve(match.Destination, ...subRel.split('/'))
+      : resolve(match.Destination);
+  }
+  return null;
+}
+
+export async function findPairedBackendContainer(
+  engine: DockerEngine,
+  control: DockerContainer,
+): Promise<DockerContainer> {
+  const all = await engine.list(true);
+  const candidates = all.filter(
+    (item) =>
+      item.Id !== control.Id &&
+      !isHelperOrBackupContainer(item.Labels, item.Names),
+  );
+
+  const safeInspect = async (id: string): Promise<DockerContainer | null> => {
+    try {
+      return await engine.inspect(id);
+    } catch (error) {
+      if (safeError(error).code === 'DOCKER_NOT_FOUND') return null;
+      throw error;
+    }
+  };
+
+  const project = control.Config.Labels?.['com.docker.compose.project'];
+  if (project) {
+    const inProject: DockerContainer[] = [];
+    for (const item of candidates) {
+      if (item.Labels?.['com.docker.compose.project'] !== project) continue;
+      const inspected = await safeInspect(item.Id);
+      if (!inspected) continue;
+      const svc = inspected.Config.Labels?.['com.docker.compose.service'];
+      if (
+        svc === 'rustdesk-console' ||
+        (svc !== 'updater' &&
+          Boolean(parseOfficialImage(inspected.Config.Image ?? '', 'backend')))
+      ) {
+        inProject.push(inspected);
+      }
+    }
+    const selected = selectUniqueContainerMatch(
+      inProject,
+      'DEPLOYMENT_BACKEND_AMBIGUOUS',
+      'Multiple backend containers were found in the same Compose project.',
+    );
+    assert(
+      selected,
+      'DEPLOYMENT_BACKEND_NOT_FOUND',
+      'Could not locate the paired rustdesk-console container in this Compose project.',
+    );
+    return selected;
+  }
+
+  const controlNets = new Set(
+    Object.keys(control.NetworkSettings?.Networks ?? {}),
+  );
+  const controlHostMode = control.HostConfig?.NetworkMode === 'host';
+  const sharedMatches: DockerContainer[] = [];
+  for (const item of candidates) {
+    const inspected = await safeInspect(item.Id);
+    if (!inspected) continue;
+    const svc = inspected.Config.Labels?.['com.docker.compose.service'];
+    if (svc === 'updater') continue;
+    if (!parseOfficialImage(inspected.Config.Image ?? '', 'backend')) continue;
+    const targetNets = inspected.NetworkSettings?.Networks ?? {};
+    const sharesNet =
+      (controlHostMode &&
+        (inspected.HostConfig?.NetworkMode === 'host' ||
+          Object.values(targetNets).some((ep) =>
+            Boolean(ep?.IPAddress || ep?.GlobalIPv6Address),
+          ))) ||
+      Object.keys(targetNets).some((net) => controlNets.has(net));
+    if (sharesNet) sharedMatches.push(inspected);
+  }
+  const selected = selectUniqueContainerMatch(
+    sharedMatches,
+    'DEPLOYMENT_BACKEND_AMBIGUOUS',
+    'Multiple rustdesk-console containers share the network; deploy each stack on its own network.',
+  );
+  assert(
+    selected,
+    'DEPLOYMENT_BACKEND_NOT_FOUND',
+    'Could not locate the paired rustdesk-console container.',
+  );
+  return selected;
 }
 
 export async function findPairedWebContainer(
@@ -364,8 +616,9 @@ export async function findPairedWebContainer(
         inProject.push(inspected);
       }
     }
-    const selected = selectUniqueWebMatch(
+    const selected = selectUniqueContainerMatch(
       inProject,
+      'DEPLOYMENT_WEB_AMBIGUOUS',
       'Multiple web containers were found in the same Compose project.',
     );
     assert(
@@ -395,8 +648,9 @@ export async function findPairedWebContainer(
       Object.keys(targetNets).some((net) => backendNets.has(net));
     if (sharesNet) sharedMatches.push(inspected);
   }
-  const selected = selectUniqueWebMatch(
+  const selected = selectUniqueContainerMatch(
     sharedMatches,
+    'DEPLOYMENT_WEB_AMBIGUOUS',
     'Multiple rustdesk-console-web containers share the network; deploy each stack on its own network.',
   );
   assert(
@@ -428,15 +682,17 @@ async function resolveFallbackInstallationId(
   allowRead: boolean,
 ): Promise<string> {
   if (allowRead) {
-    try {
-      const existing = await readJson<{ installationId: string }>(
-        join(stateDir, 'installation-id.json'),
-      );
-      if (existing?.installationId && UUID.test(existing.installationId)) {
-        return existing.installationId;
+    for (const file of ['installation-id.json', 'installation.json']) {
+      try {
+        const existing = await readJson<{ installationId: string }>(
+          join(stateDir, file),
+        );
+        if (existing?.installationId && UUID.test(existing.installationId)) {
+          return existing.installationId;
+        }
+      } catch {
+        /* Try next persisted identity file or fall back to an ephemeral ID. */
       }
-    } catch {
-      /* Fall back to a stable per-process ID when unreadable or absent. */
     }
   }
   let cached = ephemeralInstallationIds.get(stateDir);
@@ -459,6 +715,17 @@ async function ensureInstallationId(stateDir: string): Promise<string> {
   } catch (error) {
     if (!missing(error)) throw error;
   }
+  try {
+    const persisted = await readJson<{ installationId: string }>(
+      join(stateDir, 'installation.json'),
+    );
+    if (persisted?.installationId && UUID.test(persisted.installationId)) {
+      await atomicWrite(idFile, { installationId: persisted.installationId });
+      return persisted.installationId;
+    }
+  } catch {
+    /* Ignore absent or unreadable legacy installation.json and mint a new ID. */
+  }
   const created = randomUUID();
   await atomicWrite(idFile, { installationId: created });
   return created;
@@ -478,6 +745,8 @@ function mapDockerArch(daemonArch: string | undefined): 'x64' | 'arm64' {
 /**
  * Inspect live Docker containers via `/var/run/docker.sock` without requiring
  * `CONSOLE_INSTALL_DIR`, `docker-compose.override.yml`, or static file hashes.
+ * Also supports legacy 3-container Compose layouts where the dedicated `updater`
+ * container hosts the control daemon.
  */
 export async function discoverDockerInstallation(options?: {
   socketPath?: string;
@@ -485,31 +754,50 @@ export async function discoverDockerInstallation(options?: {
   ipcDir?: string;
   maintenanceFile?: string;
   selfContainerId?: string;
+  composeRoot?: string;
   healthReader?: HealthReader;
 }): Promise<DiscoveredDockerContext> {
   const socketPath =
     options?.socketPath ?? process.env.DOCKER_SOCKET ?? '/var/run/docker.sock';
-  const dataDir = resolve(process.env.DATA_DIR || '/data');
+  const envComposeRoot =
+    options?.composeRoot ?? process.env.SYSTEM_UPDATE_COMPOSE_ROOT;
+  const envLegacyRole =
+    Boolean(envComposeRoot) && process.env.SYSTEM_UPDATE_ROLE === 'updater';
+  let dataDir = resolve(
+    envLegacyRole && envComposeRoot
+      ? join(envComposeRoot, 'data')
+      : process.env.DATA_DIR || '/data',
+  );
   const updateRoot = resolve(
     process.env.SYSTEM_UPDATE_ROOT || '/var/lib/rustdesk-console-updater',
   );
-  const stateDir = resolve(
+  let stateDir = resolve(
     options?.stateDir ??
       process.env.SYSTEM_UPDATE_STATE_DIR ??
-      join(updateRoot, 'state'),
+      (envLegacyRole && envComposeRoot
+        ? process.env.SYSTEM_UPDATE_INSTALLATION
+          ? dirname(resolve(process.env.SYSTEM_UPDATE_INSTALLATION))
+          : join(envComposeRoot, 'updater-state')
+        : join(updateRoot, 'state')),
   );
-  const ipcDir = resolve(
+  let ipcDir = resolve(
     options?.ipcDir ??
       process.env.SYSTEM_UPDATE_IPC_DIR ??
-      '/run/rustdesk-console-updater',
+      (envLegacyRole && envComposeRoot
+        ? process.env.SYSTEM_UPDATE_SOCKET
+          ? dirname(resolve(process.env.SYSTEM_UPDATE_SOCKET))
+          : join(envComposeRoot, 'updater-ipc')
+        : '/run/rustdesk-console-updater'),
   );
-  const maintenanceFile = resolve(
+  let maintenanceFile = resolve(
     options?.maintenanceFile ??
       process.env.SYSTEM_UPDATE_MAINTENANCE_FILE ??
-      join(updateRoot, 'maintenance.json'),
+      (envLegacyRole && envComposeRoot
+        ? join(envComposeRoot, 'updater-maintenance', 'maintenance.json')
+        : join(updateRoot, 'maintenance.json')),
   );
   const healthReader = options?.healthReader ?? readHealth;
-  const stateIsolated =
+  let stateIsolated =
     !pathsOverlap(stateDir, dataDir) && !pathsOverlap(maintenanceFile, dataDir);
 
   const engine = new DockerEngine(socketPath);
@@ -521,11 +809,11 @@ export async function discoverDockerInstallation(options?: {
   };
 
   let daemonInfo: { OSType: string; Architecture?: string };
-  let backend: DockerContainer;
+  let self: DockerContainer;
   try {
     daemonInfo = await engine.info();
     const selfId = options?.selfContainerId ?? detectSelfContainerId();
-    backend = await engine.inspect(selfId);
+    self = await engine.inspect(selfId);
   } catch (error) {
     const fallbackInstallationId = await resolveFallbackInstallationId(
       stateDir,
@@ -594,36 +882,120 @@ export async function discoverDockerInstallation(options?: {
     libc: 'musl',
   };
 
-  const env = parseEnvList(backend.Config.Env);
+  const selfEnv = parseEnvList(self.Config.Env);
+  const composeRootRaw =
+    options?.composeRoot ??
+    process.env.SYSTEM_UPDATE_COMPOSE_ROOT ??
+    selfEnv.SYSTEM_UPDATE_COMPOSE_ROOT;
+  const isLegacyUpdater = Boolean(
+    composeRootRaw &&
+    (process.env.SYSTEM_UPDATE_ROLE === 'updater' ||
+      selfEnv.SYSTEM_UPDATE_ROLE === 'updater' ||
+      self.Config.Labels?.['com.docker.compose.service'] === 'updater'),
+  );
+  const composeRoot = isLegacyUpdater ? resolve(composeRootRaw) : undefined;
+  const control = self;
+  let backend: DockerContainer | null = isLegacyUpdater ? null : self;
 
-  if (!findDockerSocketMount(backend.Mounts ?? [], socketPath)) {
+  if (isLegacyUpdater && composeRoot) {
+    const installFile =
+      process.env.SYSTEM_UPDATE_INSTALLATION ??
+      selfEnv.SYSTEM_UPDATE_INSTALLATION;
+    const socketFile =
+      process.env.SYSTEM_UPDATE_SOCKET ??
+      selfEnv.SYSTEM_UPDATE_SOCKET ??
+      join(composeRoot, 'updater-ipc', 'control.sock');
+    stateDir = resolve(
+      options?.stateDir ??
+        process.env.SYSTEM_UPDATE_STATE_DIR ??
+        selfEnv.SYSTEM_UPDATE_STATE_DIR ??
+        (installFile
+          ? dirname(resolve(installFile))
+          : join(composeRoot, 'updater-state')),
+    );
+    ipcDir = resolve(
+      options?.ipcDir ??
+        process.env.SYSTEM_UPDATE_IPC_DIR ??
+        dirname(resolve(socketFile)),
+    );
+    maintenanceFile = resolve(
+      options?.maintenanceFile ??
+        process.env.SYSTEM_UPDATE_MAINTENANCE_FILE ??
+        selfEnv.SYSTEM_UPDATE_MAINTENANCE_FILE ??
+        join(composeRoot, 'updater-maintenance', 'maintenance.json'),
+    );
+    try {
+      backend = await findPairedBackendContainer(engine, control);
+    } catch (error) {
+      discoveryBlockers.push(safeError(error).blocker());
+    }
+    if (backend) {
+      const backendEnvForData = parseEnvList(backend.Config.Env);
+      const mappedDataDir = resolveDataDirInControl(
+        control,
+        backend,
+        backendEnvForData.DATA_DIR || '/data',
+        composeRoot,
+      );
+      if (mappedDataDir) {
+        dataDir = mappedDataDir;
+      } else {
+        dataDir = join(composeRoot, 'data');
+        discoveryBlockers.push({
+          code: 'DATA_DIR_EPHEMERAL',
+          message:
+            'Mount a writable persistent volume or host directory at DATA_DIR accessible to the updater container before updating.',
+        });
+      }
+    } else {
+      dataDir = join(composeRoot, 'data');
+    }
+    stateIsolated =
+      !pathsOverlap(stateDir, dataDir) &&
+      !pathsOverlap(maintenanceFile, dataDir);
+  }
+
+  const env = backend ? parseEnvList(backend.Config.Env) : {};
+
+  if (!findDockerSocketMount(control.Mounts ?? [], socketPath)) {
     discoveryBlockers.push({
       code: 'DOCKER_SOCKET_MOUNT_MISSING',
-      message:
-        'Mount the host Docker socket (e.g. /var/run/docker.sock:/var/run/docker.sock) on rustdesk-console before updating.',
+      message: isLegacyUpdater
+        ? 'Mount the host Docker socket (e.g. /var/run/docker.sock:/var/run/docker.sock) on updater before updating.'
+        : 'Mount the host Docker socket (e.g. /var/run/docker.sock:/var/run/docker.sock) on rustdesk-console before updating.',
     });
   }
 
-  const dataMount = findCoveringMount(backend.Mounts ?? [], dataDir);
-  if (!dataMount || !dataMount.RW) {
-    discoveryBlockers.push({
-      code: 'DATA_DIR_EPHEMERAL',
-      message:
-        'Mount a writable persistent volume or host directory at DATA_DIR before updating.',
-    });
+  if (!isLegacyUpdater) {
+    const dataMount = findCoveringMount(control.Mounts ?? [], dataDir);
+    if (!dataMount || !dataMount.RW) {
+      discoveryBlockers.push({
+        code: 'DATA_DIR_EPHEMERAL',
+        message:
+          'Mount a writable persistent volume or host directory at DATA_DIR before updating.',
+      });
+    }
   }
 
-  const stateMount = findCoveringMount(backend.Mounts ?? [], stateDir);
+  const stateMount = findCoveringMount(control.Mounts ?? [], stateDir);
   const maintenanceMount = findCoveringMount(
-    backend.Mounts ?? [],
+    control.Mounts ?? [],
     maintenanceFile,
   );
-  const stateWritableMount = Boolean(stateMount?.RW && maintenanceMount?.RW);
+  const ipcMount = isLegacyUpdater
+    ? findCoveringMount(control.Mounts ?? [], ipcDir)
+    : undefined;
+  const stateWritableMount = Boolean(
+    stateMount?.RW &&
+    maintenanceMount?.RW &&
+    (!isLegacyUpdater || ipcMount?.RW),
+  );
   if (!stateWritableMount) {
     discoveryBlockers.push({
       code: 'DEPLOYMENT_UPDATER_STATE_UNMOUNTED',
-      message:
-        'Mount a writable persistent volume at /var/lib/rustdesk-console-updater (e.g. updater-state:/var/lib/rustdesk-console-updater) before updating.',
+      message: isLegacyUpdater
+        ? 'Mount the Compose project directory read-write on updater so updater-state, updater-ipc, and updater-maintenance are persistent.'
+        : 'Mount a writable persistent volume at /var/lib/rustdesk-console-updater (e.g. updater-state:/var/lib/rustdesk-console-updater) before updating.',
     });
   }
   const canPersistState = stateIsolated && stateWritableMount;
@@ -631,11 +1003,20 @@ export async function discoverDockerInstallation(options?: {
     ? await ensureInstallationId(stateDir)
     : await resolveFallbackInstallationId(stateDir, stateIsolated);
 
+  if (isLegacyUpdater && backend && !backend.State.Running) {
+    discoveryBlockers.push({
+      code: 'DEPLOYMENT_CONTAINER_STOPPED',
+      message: 'Start the rustdesk-console container before updating.',
+    });
+  }
+
   let web: DockerContainer | null = null;
-  try {
-    web = await findPairedWebContainer(engine, backend);
-  } catch (error) {
-    discoveryBlockers.push(safeError(error).blocker());
+  if (backend) {
+    try {
+      web = await findPairedWebContainer(engine, backend);
+    } catch (error) {
+      discoveryBlockers.push(safeError(error).blocker());
+    }
   }
 
   if (web && !web.State.Running) {
@@ -645,11 +1026,20 @@ export async function discoverDockerInstallation(options?: {
     });
   }
 
-  const backendSource = parseOfficialImage(
-    backend.Config.Image ?? '',
-    'backend',
-  );
-  if (!backendSource) {
+  if (
+    isLegacyUpdater &&
+    !parseOfficialImage(control.Config.Image ?? '', 'backend')
+  ) {
+    discoveryBlockers.push({
+      code: 'UNTRUSTED_SOURCE',
+      message:
+        'The updater container does not use an official Docker Hub, GHCR, or ACR image.',
+    });
+  }
+  const backendSource = backend
+    ? parseOfficialImage(backend.Config.Image ?? '', 'backend')
+    : null;
+  if (backend && !backendSource) {
     discoveryBlockers.push({
       code: 'UNTRUSTED_SOURCE',
       message:
@@ -664,18 +1054,35 @@ export async function discoverDockerInstallation(options?: {
     });
   }
 
-  const backendBuild = readBuildInfo();
-  const backendVersion = backendBuild.version;
-  const backendCommit = backendBuild.sourceCommit;
-  const backendPort = inferContainerPort(backend, 3000);
-  const backendHealthUrl = `http://127.0.0.1:${backendPort}/api/system-update/health`;
+  let backendVersion = '0.0.0';
+  let backendCommit = '0'.repeat(40);
+  let backendHealthUrl = 'http://127.0.0.1:3000/api/system-update/health';
+  let backendHealthFailed = false;
+  if (!isLegacyUpdater && backend) {
+    const backendBuild = readBuildInfo();
+    backendVersion = backendBuild.version;
+    backendCommit = backendBuild.sourceCommit;
+    const backendPort = inferContainerPort(backend, 3000);
+    backendHealthUrl = `http://127.0.0.1:${backendPort}/api/system-update/health`;
+  } else if (backend && backend.State.Running) {
+    try {
+      const backendOrigin = resolvePeerHttpOrigin(control, backend, 3000);
+      backendHealthUrl = `${backendOrigin}/api/system-update/health`;
+      const backendHealth = await healthReader(backendHealthUrl);
+      backendVersion = backendHealth.version;
+      backendCommit = backendHealth.sourceCommit;
+    } catch (error) {
+      backendHealthFailed = true;
+      discoveryBlockers.push(safeError(error).blocker());
+    }
+  }
 
   let webVersion = '0.0.0';
   let webCommit = '0'.repeat(40);
   let webHealthUrl = 'http://rustdesk-console-web/system-update-health.json';
   if (web && web.State.Running) {
     try {
-      const webOrigin = resolvePeerHttpOrigin(backend, web, 80);
+      const webOrigin = resolvePeerHttpOrigin(control, web, 80);
       webHealthUrl = `${webOrigin}/system-update-health.json`;
       const webHealth = await healthReader(webHealthUrl);
       webVersion = webHealth.version;
@@ -686,8 +1093,9 @@ export async function discoverDockerInstallation(options?: {
   }
 
   if (
-    !STABLE_VERSION.test(backendVersion) ||
-    !/^[a-f0-9]{40}$/.test(backendCommit)
+    (!isLegacyUpdater || (backend?.State.Running && !backendHealthFailed)) &&
+    (!STABLE_VERSION.test(backendVersion) ||
+      !/^[a-f0-9]{40}$/.test(backendCommit))
   ) {
     discoveryBlockers.push({
       code: 'INSTALLATION_VERSION_UNSUPPORTED',
@@ -706,18 +1114,45 @@ export async function discoverDockerInstallation(options?: {
     });
   }
 
-  const rawDbType = (
-    env.DB_TYPE?.trim() ||
-    process.env.DB_TYPE?.trim() ||
-    'sqlite'
-  ).toLowerCase();
+  if (isLegacyUpdater) {
+    const updaterBuild = readBuildInfo();
+    if (
+      !updaterBuild.ready ||
+      !STABLE_VERSION.test(updaterBuild.version) ||
+      !/^[a-f0-9]{40}$/.test(updaterBuild.sourceCommit)
+    ) {
+      discoveryBlockers.push({
+        code: 'INSTALLATION_VERSION_UNSUPPORTED',
+        message:
+          'Automatic updates require an official stable updater release (not nightly or dev).',
+      });
+    } else if (
+      backend?.State.Running &&
+      !backendHealthFailed &&
+      STABLE_VERSION.test(backendVersion) &&
+      /^[a-f0-9]{40}$/.test(backendCommit) &&
+      (updaterBuild.version !== backendVersion ||
+        updaterBuild.sourceCommit !== backendCommit)
+    ) {
+      discoveryBlockers.push({
+        code: 'INSTALLATION_DRIFT',
+        message:
+          'The updater container release differs from the running rustdesk-console backend. Align both containers to the same release before updating.',
+      });
+    }
+  }
+
+  const readDbEnv = (key: string): string | undefined =>
+    isLegacyUpdater ? env[key] : (env[key] ?? process.env[key]);
+  const readDbEnvTrimmed = (key: string): string | undefined =>
+    isLegacyUpdater
+      ? env[key]?.trim()
+      : env[key]?.trim() || process.env[key]?.trim();
+
+  const rawDbType = (readDbEnvTrimmed('DB_TYPE') || 'sqlite').toLowerCase();
   let database: DatabaseConfig;
   if (rawDbType === 'mysql' || rawDbType === 'mariadb') {
-    const rawPort = (
-      env.DB_PORT?.trim() ||
-      process.env.DB_PORT?.trim() ||
-      '3306'
-    ).trim();
+    const rawPort = (readDbEnvTrimmed('DB_PORT') || '3306').trim();
     const parsedPort = /^\d+$/.test(rawPort) ? Number(rawPort) : Number.NaN;
     const validPort =
       Number.isInteger(parsedPort) && parsedPort >= 1 && parsedPort <= 65535;
@@ -728,7 +1163,7 @@ export async function discoverDockerInstallation(options?: {
       });
     }
     const passwordFile = join(stateDir, 'mysql.password');
-    const password = env.DB_PASSWORD ?? process.env.DB_PASSWORD ?? '';
+    const password = readDbEnv('DB_PASSWORD') ?? '';
     const storedPassword = `${password}\n`;
     if (validPort && canPersistState) {
       await fs.mkdir(stateDir, { recursive: true, mode: 0o700 });
@@ -746,16 +1181,13 @@ export async function discoverDockerInstallation(options?: {
     }
     database = {
       kind: 'mysql',
-      host: env.DB_HOST?.trim() || process.env.DB_HOST?.trim() || 'localhost',
+      host: readDbEnvTrimmed('DB_HOST') || 'localhost',
       port: validPort ? parsedPort : 3306,
-      username:
-        env.DB_USERNAME?.trim() || process.env.DB_USERNAME?.trim() || 'root',
-      database:
-        env.DB_DATABASE || process.env.DB_DATABASE || 'rustdesk_console',
+      username: readDbEnvTrimmed('DB_USERNAME') || 'root',
+      database: readDbEnv('DB_DATABASE') || 'rustdesk_console',
       passwordFile,
       exclusiveSchema:
-        (env.SYSTEM_UPDATE_MYSQL_EXCLUSIVE_SCHEMA ??
-          process.env.SYSTEM_UPDATE_MYSQL_EXCLUSIVE_SCHEMA) === 'true',
+        readDbEnv('SYSTEM_UPDATE_MYSQL_EXCLUSIVE_SCHEMA') === 'true',
     };
   } else {
     if (rawDbType !== 'sqlite') {
@@ -796,8 +1228,10 @@ export async function discoverDockerInstallation(options?: {
     return syntheticComponent(component, version, commit, platform);
   };
 
-  const backendName = stripLeadingSlash(backend.Name);
-  const backendImage = backend.Config.Image ?? '';
+  const backendName = backend
+    ? stripLeadingSlash(backend.Name)
+    : 'rustdesk-console';
+  const backendImage = backend?.Config.Image ?? '';
   const webImage = web?.Config.Image ?? '';
   const backendUsesLatest =
     usesLatestTag(backendImage) ||
@@ -811,6 +1245,55 @@ export async function discoverDockerInstallation(options?: {
       persisted?.docker?.webUsesLatest &&
       persisted.docker.webImage === webImage,
     );
+
+  let legacyDockerFields: Partial<NonNullable<Installation['docker']>> = {};
+  if (isLegacyUpdater && composeRoot) {
+    const updaterImage = control.Config.Image ?? '';
+    const updaterUsesLatest =
+      usesLatestTag(updaterImage) ||
+      Boolean(
+        persisted?.docker?.updaterUsesLatest &&
+        persisted.docker.updaterImage === updaterImage,
+      );
+    const composeServices =
+      backend && web
+        ? {
+            backend:
+              backend.Config.Labels?.['com.docker.compose.service'] ||
+              'rustdesk-console',
+            web:
+              web.Config.Labels?.['com.docker.compose.service'] ||
+              'rustdesk-console-web',
+            updater:
+              control.Config.Labels?.['com.docker.compose.service'] ||
+              'updater',
+          }
+        : undefined;
+    const allowedOverrideServices = new Set(
+      composeServices
+        ? [
+            composeServices.backend,
+            composeServices.web,
+            composeServices.updater,
+          ]
+        : ['rustdesk-console', 'rustdesk-console-web', 'updater'],
+    );
+    const overrideFile = await detectLegacyOverrideFile(
+      control,
+      composeRoot,
+      allowedOverrideServices,
+    );
+    legacyDockerFields = {
+      updaterId: control.Id,
+      updaterName: stripLeadingSlash(control.Name),
+      updaterImage,
+      updaterImageId: control.Image,
+      updaterUsesLatest,
+      updaterNetworks: structuredClone(control.NetworkSettings?.Networks ?? {}),
+      ...(overrideFile ? { overrideFile } : {}),
+      ...(composeServices ? { composeServices } : {}),
+    };
+  }
 
   const installation: Installation = {
     schemaVersion: 1,
@@ -830,18 +1313,21 @@ export async function discoverDockerInstallation(options?: {
     database,
     docker: {
       socketPath,
-      backendId: backend.Id,
+      backendId: backend?.Id ?? '',
       backendName,
       backendImage,
-      backendImageId: backend.Image,
+      backendImageId: backend?.Image ?? '',
       backendUsesLatest,
-      backendNetworks: structuredClone(backend.NetworkSettings?.Networks ?? {}),
+      backendNetworks: structuredClone(
+        backend?.NetworkSettings?.Networks ?? {},
+      ),
       webId: web?.Id ?? '',
       webName: web ? stripLeadingSlash(web.Name) : 'rustdesk-console-web',
       webImage,
       webImageId: web?.Image ?? '',
       webUsesLatest,
       webNetworks: structuredClone(web?.NetworkSettings?.Networks ?? {}),
+      ...legacyDockerFields,
     },
   };
 
@@ -867,6 +1353,10 @@ export class DockerDeployment implements DeploymentAdapter {
     engine?: DockerEngine,
     private readonly health: HealthReader = readHealth,
     private readonly digestResolver?: PlatformDigestResolver,
+    private readonly helperVerifier: (
+      installation: Installation,
+      expected?: InstalledComponent,
+    ) => Promise<void> = verifyHelper,
   ) {
     assert(
       installation.docker,
@@ -877,6 +1367,10 @@ export class DockerDeployment implements DeploymentAdapter {
     this.engine =
       engine ??
       new DockerEngine(process.env.DOCKER_SOCKET || this.settings.socketPath);
+  }
+
+  private isThreeContainer(): boolean {
+    return Boolean(this.settings.updaterName);
   }
 
   private containerName(component: Component): string {
@@ -901,6 +1395,13 @@ export class DockerDeployment implements DeploymentAdapter {
     return this.settings.webUsesLatest ?? usesLatestTag(this.settings.webImage);
   }
 
+  private tracksLatestUpdaterTag(): boolean {
+    return (
+      this.settings.updaterUsesLatest ??
+      usesLatestTag(this.settings.updaterImage ?? '')
+    );
+  }
+
   private preparedStatePath(planId: string): string {
     return join(
       this.installation.stateDir,
@@ -922,6 +1423,13 @@ export class DockerDeployment implements DeploymentAdapter {
     );
   }
 
+  private overrideBackupPath(planId: string): string {
+    return join(
+      this.installation.stateDir,
+      `docker-override-${planId.slice(0, 12)}.json`,
+    );
+  }
+
   private savedPortsPath(): string {
     return join(this.installation.stateDir, 'docker-ports.json');
   }
@@ -940,9 +1448,9 @@ export class DockerDeployment implements DeploymentAdapter {
 
   private async readCreatedContainers(
     planId: string,
-  ): Promise<Partial<Record<Component, string>>> {
+  ): Promise<Partial<Record<Component | 'updater', string>>> {
     try {
-      return await readJson<Partial<Record<Component, string>>>(
+      return await readJson<Partial<Record<Component | 'updater', string>>>(
         this.createdContainersPath(planId),
       );
     } catch {
@@ -969,6 +1477,18 @@ export class DockerDeployment implements DeploymentAdapter {
       >(this.tagMutationsPath(planId));
     } catch {
       return [];
+    }
+  }
+
+  private async readOverrideBackup(
+    planId: string,
+  ): Promise<{ existed: boolean; content: string | null } | null> {
+    try {
+      return await readJson<{ existed: boolean; content: string | null }>(
+        this.overrideBackupPath(planId),
+      );
+    } catch {
+      return null;
     }
   }
 
@@ -999,6 +1519,26 @@ export class DockerDeployment implements DeploymentAdapter {
     }
   }
 
+  private assertRecordedUpdaterIdentity(
+    container: DockerContainer,
+    code: 'INSTALLATION_DRIFT' | 'CONFIGURATION_DRIFT',
+  ): void {
+    if (this.settings.updaterId) {
+      assert(
+        container.Id === this.settings.updaterId,
+        code,
+        'The updater container changed after discovery. Preview the update again.',
+      );
+    }
+    if (this.settings.updaterImageId) {
+      assert(
+        container.Image === this.settings.updaterImageId,
+        code,
+        'The updater container image changed after discovery. Preview the update again.',
+      );
+    }
+  }
+
   private async readSavedPorts(): Promise<
     Record<string, NonNullable<DockerContainer['NetworkSettings']['Ports']>>
   > {
@@ -1011,8 +1551,15 @@ export class DockerDeployment implements DeploymentAdapter {
     }
   }
 
-  private backupContainerName(component: Component, planId: string): string {
-    return `${this.containerName(component)}-previous-${planId.slice(0, 12)}`;
+  private backupContainerName(
+    role: Component | 'updater',
+    planId: string,
+  ): string {
+    const base =
+      role === 'updater'
+        ? (this.settings.updaterName ?? 'updater')
+        : this.containerName(role);
+    return `${base}-previous-${planId.slice(0, 12)}`;
   }
 
   private workerContainerName(jobId: string): string {
@@ -1033,13 +1580,17 @@ export class DockerDeployment implements DeploymentAdapter {
     const web = await this.engine.inspect(this.settings.webName);
     this.assertRecordedIdentity('backend', backend, 'INSTALLATION_DRIFT');
     this.assertRecordedIdentity('web', web, 'INSTALLATION_DRIFT');
-    return digest(
-      canonical({
-        installationId: this.installation.installationId,
-        backend: containerFingerprint(backend),
-        web: containerFingerprint(web),
-      }),
-    );
+    const payload: Record<string, unknown> = {
+      installationId: this.installation.installationId,
+      backend: containerFingerprint(backend),
+      web: containerFingerprint(web),
+    };
+    if (this.isThreeContainer()) {
+      const updater = await this.engine.inspect(this.settings.updaterName!);
+      this.assertRecordedUpdaterIdentity(updater, 'INSTALLATION_DRIFT');
+      payload.updater = containerFingerprint(updater);
+    }
+    return digest(canonical(payload));
   }
 
   async preflight(): Promise<Blocker[]> {
@@ -1062,6 +1613,19 @@ export class DockerDeployment implements DeploymentAdapter {
         );
         assert(
           source,
+          'UNTRUSTED_SOURCE',
+          'Only official Docker Hub, GHCR, and Alibaba Cloud ACR images can be updated automatically.',
+        );
+      }
+      if (this.isThreeContainer()) {
+        const updater = await this.engine.inspect(this.settings.updaterName!);
+        assert(
+          updater.State.Running,
+          'DEPLOYMENT_CONTAINER_STOPPED',
+          'The updater container must be running before starting an update.',
+        );
+        assert(
+          parseOfficialImage(updater.Config.Image ?? '', 'backend'),
           'UNTRUSTED_SOURCE',
           'Only official Docker Hub, GHCR, and Alibaba Cloud ACR images can be updated automatically.',
         );
@@ -1107,6 +1671,10 @@ export class DockerDeployment implements DeploymentAdapter {
       const live = await this.engine.inspect(this.containerName(component));
       this.assertRecordedIdentity(component, live, 'CONFIGURATION_DRIFT');
     }
+    if (this.isThreeContainer()) {
+      const liveUpdater = await this.engine.inspect(this.settings.updaterName!);
+      this.assertRecordedUpdaterIdentity(liveUpdater, 'CONFIGURATION_DRIFT');
+    }
   }
 
   async stopApplications(): Promise<void> {
@@ -1118,7 +1686,7 @@ export class DockerDeployment implements DeploymentAdapter {
       : {};
     const inspected: { component: Component; container: DockerContainer }[] =
       [];
-    // Verify BOTH container identities before stopping either container so an
+    // Verify managed container identities before stopping any container so an
     // external recreation can never be stopped by an in-flight update job.
     for (const component of ['web', 'backend'] as const) {
       const existing = await this.engine.find(this.containerName(component));
@@ -1138,6 +1706,25 @@ export class DockerDeployment implements DeploymentAdapter {
         );
       }
       inspected.push({ component, container: existing });
+    }
+    if (this.isThreeContainer()) {
+      const existingUpdater = await this.engine.find(
+        this.settings.updaterName!,
+      );
+      if (existingUpdater) {
+        const allowedUpdaterIds = new Set<string>(
+          [this.settings.updaterId, createdIds.updater].filter(
+            (id): id is string => Boolean(id),
+          ),
+        );
+        if (allowedUpdaterIds.size > 0) {
+          assert(
+            allowedUpdaterIds.has(existingUpdater.Id),
+            'CONFIGURATION_DRIFT',
+            'The updater container changed before shutdown and applications will not be stopped.',
+          );
+        }
+      }
     }
 
     const savedPorts = await this.readSavedPorts();
@@ -1294,6 +1881,88 @@ export class DockerDeployment implements DeploymentAdapter {
   }
 
   async updateHelper(plan: PersistedPlan): Promise<void> {
+    const expected = plan.targets.backend;
+    if (this.isThreeContainer()) {
+      const backendUpdated = plan.view.components.some(
+        (component) =>
+          component.component === 'backend' && component.action === 'update',
+      );
+      if (backendUpdated) {
+        const updaterName = this.settings.updaterName!;
+        const prevName = this.backupContainerName('updater', plan.view.planId);
+        const prepared = await this.readPreparedImages(plan.view.planId);
+        const createdIds = await this.readCreatedContainers(plan.view.planId);
+        const backendSource = parseOfficialImage(
+          this.settings.backendImage,
+          'backend',
+        );
+        const updaterSource = parseOfficialImage(
+          this.settings.updaterImage ?? this.settings.backendImage,
+          'backend',
+        );
+        assert(
+          backendSource && updaterSource,
+          'UNTRUSTED_SOURCE',
+          'Cannot switch an untrusted updater container image.',
+        );
+        const nextBackendRef = targetImageReference(
+          backendSource,
+          expected.version,
+        );
+        const verifiedImageId =
+          prepared.backend ?? (await this.engine.image(nextBackendRef)).Id;
+        const nextUpdaterRef = targetImageReference(
+          updaterSource,
+          expected.version,
+        );
+        await this.engine.tagImage(
+          verifiedImageId,
+          updaterSource.repository,
+          expected.version,
+        );
+        const nextImage = await this.engine.image(verifiedImageId);
+
+        const current = await this.engine.inspect(updaterName);
+        this.assertRecordedUpdaterIdentity(current, 'CONFIGURATION_DRIFT');
+        await this.engine.stop(current.Id);
+        const oldImage = await this.engine
+          .image(current.Image)
+          .catch(() => ({ Id: current.Image, Config: {} }));
+        const createSpec = replacementConfig(
+          current,
+          oldImage.Config ?? {},
+          nextImage.Config ?? {},
+          nextUpdaterRef,
+        );
+
+        const stalePrev = await this.engine.find(prevName);
+        if (stalePrev) {
+          assert(
+            stalePrev.Id === current.Id,
+            'OWNERSHIP_UNCERTAIN',
+            'The backup updater container name is already occupied by an unrelated container.',
+          );
+        }
+        await this.engine.rename(current.Id, prevName);
+        await this.engine.detachNetworks(current);
+        const createdId = await this.engine.create(updaterName, createSpec);
+        createdIds.updater = createdId;
+        await atomicWrite(
+          this.createdContainersPath(plan.view.planId),
+          createdIds,
+        );
+        const created = await this.engine.inspect(createdId);
+        assert(
+          created.Image === verifiedImageId,
+          'IMAGE_IDENTITY_MISMATCH',
+          'The created updater container did not match the verified target image.',
+        );
+        await this.engine.start(createdId);
+      }
+      await this.helperVerifier(this.installation, expected);
+      return;
+    }
+
     const defaultSocket = normalizePosixPath(
       join(this.installation.ipcDir, 'control.sock'),
     );
@@ -1314,7 +1983,6 @@ export class DockerDeployment implements DeploymentAdapter {
       req.on('timeout', () => { req.destroy(); process.exit(4); });
       req.end(JSON.stringify({ operation: 'health', body: {} }));
     `;
-    const expected = plan.targets.backend;
     for (let attempt = 0; attempt < 30; attempt++) {
       try {
         const backend = await this.engine.inspect(this.settings.backendName);
@@ -1379,6 +2047,7 @@ export class DockerDeployment implements DeploymentAdapter {
     const origDocker = record.originalInstallation.docker;
     const createdIds = await this.readCreatedContainers(planId);
     const tagMutations = await this.readTagMutations(planId);
+    const overrideBackup = await this.readOverrideBackup(planId);
 
     // Only restore `:latest` tags that THIS job actually modified, and only if
     // they still point to the image written by this job.
@@ -1393,6 +2062,31 @@ export class DockerDeployment implements DeploymentAdapter {
           mutation.repository,
           mutation.tag,
         );
+      }
+    }
+
+    if (overrideBackup && origDocker?.overrideFile) {
+      try {
+        const stat = await fs.lstat(origDocker.overrideFile);
+        assert(
+          stat.isFile() && !stat.isSymbolicLink(),
+          'INSTALLATION_PERMISSIONS',
+          'The Compose override file must be a regular non-symlink file.',
+        );
+      } catch (error: unknown) {
+        if (!missing(error)) throw error;
+      }
+      if (
+        overrideBackup.existed &&
+        typeof overrideBackup.content === 'string'
+      ) {
+        await atomicWriteText(
+          origDocker.overrideFile,
+          overrideBackup.content,
+          0o644,
+        );
+      } else if (!overrideBackup.existed) {
+        await fs.rm(origDocker.overrideFile, { force: true });
       }
     }
 
@@ -1461,10 +2155,97 @@ export class DockerDeployment implements DeploymentAdapter {
         );
       }
     }
+
+    if (origDocker?.updaterName) {
+      const liveName = origDocker.updaterName;
+      const prevName = `${liveName}-previous-${planId.slice(0, 12)}`;
+      const previous = await this.engine.find(prevName);
+      if (previous) {
+        if (origDocker.updaterId) {
+          assert(
+            previous.Id === origDocker.updaterId,
+            'OWNERSHIP_UNCERTAIN',
+            'The backup updater container does not match the original container identity.',
+          );
+        }
+        const current = await this.engine.find(liveName);
+        if (current) {
+          assert(
+            createdIds.updater === current.Id,
+            'OWNERSHIP_UNCERTAIN',
+            'The live updater container was not created by this update job and will not be removed.',
+          );
+          await this.engine.stop(current.Id).catch(() => undefined);
+          await this.engine.remove(current.Id);
+        }
+        await this.engine.rename(previous.Id, liveName);
+        await this.engine.restoreNetworks(
+          previous,
+          origDocker.updaterNetworks ?? previous.NetworkSettings?.Networks,
+        );
+        await this.engine.start(previous.Id);
+        await this.helperVerifier(
+          record.originalInstallation,
+          record.originalInstallation.current.backend,
+        );
+      } else {
+        const current = await this.engine.find(liveName);
+        assert(
+          current,
+          'DOCKER_NOT_FOUND',
+          'The original updater container is missing and cannot be restored automatically.',
+        );
+        if (origDocker.updaterId) {
+          assert(
+            current.Id === origDocker.updaterId,
+            'OWNERSHIP_UNCERTAIN',
+            'The live updater container does not match the original container identity.',
+          );
+        }
+        if (origDocker.updaterImageId) {
+          assert(
+            current.Image === origDocker.updaterImageId,
+            'IMAGE_IDENTITY_MISMATCH',
+            'Cannot restore previous data against an updater container running a different image.',
+          );
+        }
+        await this.engine.restoreNetworks(
+          current,
+          origDocker.updaterNetworks ?? current.NetworkSettings?.Networks,
+        );
+        if (!current.State.Running) {
+          await this.engine.start(current.Id);
+        }
+      }
+    }
+
     await atomicWrite(
       join(this.installation.stateDir, 'installation.json'),
       record.originalInstallation,
     );
+  }
+
+  private overrideImageRef(
+    component: Component,
+    plan: PersistedPlan,
+    liveContainer: DockerContainer,
+    configuredImage: string,
+  ): string {
+    const changed = plan.view.components.some(
+      (c) => c.component === component && c.action === 'update',
+    );
+    if (!changed) {
+      return liveContainer.Config.Image || configuredImage;
+    }
+    const source = parseOfficialImage(configuredImage, component);
+    const target = plan.targets[component];
+    if (!source) return target.artifact.url;
+    if (source.registry === 'acr') {
+      return target.artifact.acrSha256
+        ? `${source.repository}@sha256:${target.artifact.acrSha256}`
+        : targetImageReference(source, target.version);
+    }
+    return `${source.repository}@sha256:${target.artifact.sha256}`;
   }
 
   async commit(plan: PersistedPlan): Promise<void> {
@@ -1473,7 +2254,32 @@ export class DockerDeployment implements DeploymentAdapter {
     // retires them safely once the job reaches terminal `succeeded`.
     const backend = await this.engine.inspect(this.settings.backendName);
     const web = await this.engine.inspect(this.settings.webName);
+    const updater = this.isThreeContainer()
+      ? await this.engine.inspect(this.settings.updaterName!)
+      : null;
     const mutations = await this.readTagMutations(plan.view.planId);
+    const recordAndRetagLatest = async (
+      repository: string,
+      imageId: string,
+    ) => {
+      const existingTag = await this.findImageByRef(`${repository}:latest`);
+      const previousId = existingTag?.Id ?? null;
+      if (previousId === imageId) return;
+      if (
+        !mutations.some(
+          (m) => m.repository === repository && m.tag === 'latest',
+        )
+      ) {
+        mutations.push({
+          repository,
+          tag: 'latest',
+          previousId,
+          nextId: imageId,
+        });
+        await atomicWrite(this.tagMutationsPath(plan.view.planId), mutations);
+      }
+      await this.engine.tagImage(imageId, repository, 'latest');
+    };
     for (const change of plan.view.components.filter(
       (c) => c.action === 'update',
     )) {
@@ -1484,26 +2290,98 @@ export class DockerDeployment implements DeploymentAdapter {
       );
       if (!source) continue;
       const live = change.component === 'backend' ? backend : web;
-      const existingTag = await this.findImageByRef(
-        `${source.repository}:latest`,
-      );
-      const previousId = existingTag?.Id ?? null;
-      if (previousId === live.Image) continue;
-      if (
-        !mutations.some(
-          (m) => m.repository === source.repository && m.tag === 'latest',
-        )
-      ) {
-        mutations.push({
-          repository: source.repository,
-          tag: 'latest',
-          previousId,
-          nextId: live.Image,
-        });
-        await atomicWrite(this.tagMutationsPath(plan.view.planId), mutations);
-      }
-      await this.engine.tagImage(live.Image, source.repository, 'latest');
+      await recordAndRetagLatest(source.repository, live.Image);
     }
+    if (
+      updater &&
+      plan.view.components.some(
+        (c) => c.component === 'backend' && c.action === 'update',
+      ) &&
+      this.tracksLatestUpdaterTag()
+    ) {
+      const updaterSource = parseOfficialImage(
+        this.settings.updaterImage ?? this.settings.backendImage,
+        'backend',
+      );
+      if (updaterSource) {
+        await recordAndRetagLatest(updaterSource.repository, updater.Image);
+      }
+    }
+
+    if (
+      updater &&
+      this.settings.overrideFile &&
+      this.settings.composeServices
+    ) {
+      const allowedServices = new Set([
+        this.settings.composeServices.backend,
+        this.settings.composeServices.web,
+        this.settings.composeServices.updater,
+      ]);
+      const existingBackup = await this.readOverrideBackup(plan.view.planId);
+      if (!existingBackup) {
+        let existed = false;
+        let content: string | null = null;
+        try {
+          const stat = await fs.lstat(this.settings.overrideFile);
+          assert(
+            stat.isFile() && !stat.isSymbolicLink(),
+            'INSTALLATION_PERMISSIONS',
+            'The Compose override file must be a regular non-symlink file.',
+          );
+          assert(
+            await isManagedImageOnlyOverride(
+              this.settings.overrideFile,
+              allowedServices,
+            ),
+            'CONFIGURATION_DRIFT',
+            'The Compose override file contains custom non-image settings and will not be overwritten automatically.',
+          );
+          existed = true;
+          content = await fs.readFile(this.settings.overrideFile, 'utf8');
+        } catch (error: unknown) {
+          if (!missing(error)) throw error;
+        }
+        await atomicWrite(this.overrideBackupPath(plan.view.planId), {
+          existed,
+          content,
+        });
+      }
+      const backendOverride = this.overrideImageRef(
+        'backend',
+        plan,
+        backend,
+        this.settings.backendImage,
+      );
+      const webOverride = this.overrideImageRef(
+        'web',
+        plan,
+        web,
+        this.settings.webImage,
+      );
+      const backendChanged = plan.view.components.some(
+        (c) => c.component === 'backend' && c.action === 'update',
+      );
+      const updaterOverride = backendChanged
+        ? backendOverride
+        : updater.Config.Image || this.settings.updaterImage || backendOverride;
+      await atomicWrite(
+        this.settings.overrideFile,
+        {
+          services: {
+            [this.settings.composeServices.backend]: {
+              image: backendOverride,
+            },
+            [this.settings.composeServices.web]: { image: webOverride },
+            [this.settings.composeServices.updater]: {
+              image: updaterOverride,
+            },
+          },
+        },
+        0o644,
+      );
+    }
+
     const next: Installation = {
       ...structuredClone(this.installation),
       current: structuredClone(plan.targets),
@@ -1521,6 +2399,17 @@ export class DockerDeployment implements DeploymentAdapter {
         webImageId: web.Image,
         webUsesLatest: this.tracksLatestTag('web'),
         webNetworks: structuredClone(web.NetworkSettings?.Networks ?? {}),
+        ...(updater
+          ? {
+              updaterId: updater.Id,
+              updaterImage: updater.Config.Image ?? this.settings.updaterImage,
+              updaterImageId: updater.Image,
+              updaterUsesLatest: this.tracksLatestUpdaterTag(),
+              updaterNetworks: structuredClone(
+                updater.NetworkSettings?.Networks ?? {},
+              ),
+            }
+          : {}),
       },
     };
     await atomicWrite(
@@ -1548,22 +2437,28 @@ export class DockerDeployment implements DeploymentAdapter {
     const record = await new UpdateStore(this.installation.stateDir)
       .job(jobId)
       .catch(() => null);
+    const controlRole = this.isThreeContainer() ? 'updater' : 'backend';
+    const controlName = this.isThreeContainer()
+      ? this.settings.updaterName!
+      : this.settings.backendName;
     const fallbackPrevName = record
-      ? this.backupContainerName('backend', record.plan.view.planId)
+      ? this.backupContainerName(controlRole, record.plan.view.planId)
       : undefined;
 
-    // Prefer the original container (`prevName`) during post-switch crash recovery
-    // if `liveName` is missing or broken, and always pin the worker image to the
-    // immutable original `backendImageId`.
-    const liveBackend = await this.engine.find(this.settings.backendName);
-    const prevBackend = fallbackPrevName
+    // Prefer the original control container (`prevName`) during post-switch crash
+    // recovery if `liveName` is missing or broken, and always pin the worker
+    // image to the immutable original control image ID.
+    const liveControl = await this.engine.find(controlName);
+    const prevControl = fallbackPrevName
       ? await this.engine.find(fallbackPrevName)
       : null;
-    const referenceBackend = liveBackend ?? prevBackend;
+    const referenceControl = liveControl ?? prevControl;
 
     const networkSource =
-      record?.originalInstallation.docker?.backendNetworks ??
-      referenceBackend?.NetworkSettings?.Networks ??
+      (this.isThreeContainer()
+        ? record?.originalInstallation.docker?.updaterNetworks
+        : record?.originalInstallation.docker?.backendNetworks) ??
+      referenceControl?.NetworkSettings?.Networks ??
       {};
     const endpoints: Record<string, ReturnType<typeof networkEndpoint>> = {};
     for (const [netName, endpoint] of Object.entries(networkSource)) {
@@ -1575,7 +2470,7 @@ export class DockerDeployment implements DeploymentAdapter {
       };
     }
 
-    const hostMode = referenceBackend?.HostConfig?.NetworkMode === 'host';
+    const hostMode = referenceControl?.HostConfig?.NetworkMode === 'host';
     const ensureWorkerNetworks = async (worker: DockerContainer) => {
       if (hostMode) return;
       const attached = worker.NetworkSettings?.Networks ?? {};
@@ -1603,29 +2498,36 @@ export class DockerDeployment implements DeploymentAdapter {
     }
 
     assert(
-      referenceBackend,
+      referenceControl,
       'DOCKER_NOT_FOUND',
-      'Could not locate the backend or backup container to derive worker mounts.',
+      this.isThreeContainer()
+        ? 'Could not locate the updater or backup container to derive worker mounts.'
+        : 'Could not locate the backend or backup container to derive worker mounts.',
     );
 
     const workerImage =
-      record?.originalInstallation.docker?.backendImageId ||
-      this.settings.backendImageId ||
-      prevBackend?.Image ||
-      referenceBackend.Image;
+      (this.isThreeContainer()
+        ? record?.originalInstallation.docker?.updaterImageId ||
+          this.settings.updaterImageId
+        : record?.originalInstallation.docker?.backendImageId ||
+          this.settings.backendImageId) ||
+      prevControl?.Image ||
+      referenceControl.Image;
 
     const socketMount = findDockerSocketMount(
-      referenceBackend.Mounts ?? [],
+      referenceControl.Mounts ?? [],
       this.settings.socketPath,
     );
     assert(
       socketMount,
       'DOCKER_SOCKET_MOUNT_MISSING',
-      'Cannot spawn update worker without a mounted Docker socket on the backend container.',
+      this.isThreeContainer()
+        ? 'Cannot spawn update worker without a mounted Docker socket on the updater container.'
+        : 'Cannot spawn update worker without a mounted Docker socket on the backend container.',
     );
 
     const dataMount = findCoveringMount(
-      referenceBackend.Mounts ?? [],
+      referenceControl.Mounts ?? [],
       this.installation.dataDir,
     );
     assert(
@@ -1635,17 +2537,17 @@ export class DockerDeployment implements DeploymentAdapter {
     );
 
     const stateMount = findCoveringMount(
-      referenceBackend.Mounts ?? [],
+      referenceControl.Mounts ?? [],
       this.installation.stateDir,
     );
     assert(
       stateMount && stateMount.RW,
       'DEPLOYMENT_UPDATER_STATE_UNMOUNTED',
-      'Cannot spawn update worker without a shared persistent mount covering /var/lib/rustdesk-console-updater.',
+      'Cannot spawn update worker without a shared persistent mount covering updater state.',
     );
 
     const stateWorkerMount = reconstructWorkerMount(
-      referenceBackend,
+      referenceControl,
       stateMount,
       false,
     );
@@ -1657,7 +2559,7 @@ export class DockerDeployment implements DeploymentAdapter {
         Target: '/var/run/docker.sock',
         ReadOnly: false,
       },
-      reconstructWorkerMount(referenceBackend, dataMount, false),
+      reconstructWorkerMount(referenceControl, dataMount, false),
     ];
     if (
       normalizePosixPath(stateMount.Destination) !==
@@ -1669,7 +2571,7 @@ export class DockerDeployment implements DeploymentAdapter {
     const mountedTargets = new Set(
       workerMounts.map((m) => normalizePosixPath(m.Target)),
     );
-    for (const extra of referenceBackend.Mounts ?? []) {
+    for (const extra of referenceControl.Mounts ?? []) {
       const extraDest = normalizePosixPath(extra.Destination);
       if (mountedTargets.has(extraDest)) continue;
       if (
@@ -1678,11 +2580,11 @@ export class DockerDeployment implements DeploymentAdapter {
       ) {
         mountedTargets.add(extraDest);
         workerMounts.push(
-          reconstructWorkerMount(referenceBackend, extra, !extra.RW),
+          reconstructWorkerMount(referenceControl, extra, !extra.RW),
         );
       }
     }
-    const backendEnv = parseEnvList(referenceBackend.Config.Env);
+    const controlEnv = parseEnvList(referenceControl.Config.Env);
     const proxyEnv: string[] = [];
     for (const key of [
       'HTTPS_PROXY',
@@ -1692,13 +2594,17 @@ export class DockerDeployment implements DeploymentAdapter {
       'NODE_EXTRA_CA_CERTS',
       'GITHUB_TOKEN',
     ]) {
-      const val = backendEnv[key] || process.env[key];
+      const val = controlEnv[key] || process.env[key];
       if (val) proxyEnv.push(`${key}=${val}`);
     }
     if (proxyEnv.some((e) => /^https_proxy=/i.test(e))) {
       proxyEnv.push('NODE_USE_ENV_PROXY=1');
     }
 
+    const workerSocket =
+      process.env.SYSTEM_UPDATE_SOCKET ||
+      controlEnv.SYSTEM_UPDATE_SOCKET ||
+      join(this.installation.ipcDir, 'control.sock');
     const workerSpec: DockerCreate = {
       Image: workerImage,
       Healthcheck: { Test: ['NONE'] },
@@ -1707,6 +2613,9 @@ export class DockerDeployment implements DeploymentAdapter {
         'SYSTEM_UPDATE_DEPLOYMENT=managed-compose',
         `SYSTEM_UPDATE_STATE_DIR=${this.installation.stateDir}`,
         `SYSTEM_UPDATE_MAINTENANCE_FILE=${this.installation.maintenanceFile}`,
+        ...(this.isThreeContainer()
+          ? [`SYSTEM_UPDATE_SOCKET=${workerSocket}`]
+          : []),
         'DOCKER_SOCKET=/var/run/docker.sock',
         `DATA_DIR=${this.installation.dataDir}`,
         ...proxyEnv,
@@ -1718,25 +2627,25 @@ export class DockerDeployment implements DeploymentAdapter {
       HostConfig: {
         Mounts: workerMounts,
         RestartPolicy: { Name: 'on-failure', MaximumRetryCount: 10 },
-        ...(referenceBackend.HostConfig?.ExtraHosts?.length
+        ...(referenceControl.HostConfig?.ExtraHosts?.length
           ? {
               ExtraHosts: structuredClone(
-                referenceBackend.HostConfig.ExtraHosts,
+                referenceControl.HostConfig.ExtraHosts,
               ),
             }
           : {}),
-        ...(referenceBackend.HostConfig?.Dns?.length
-          ? { Dns: structuredClone(referenceBackend.HostConfig.Dns) }
+        ...(referenceControl.HostConfig?.Dns?.length
+          ? { Dns: structuredClone(referenceControl.HostConfig.Dns) }
           : {}),
-        ...(referenceBackend.HostConfig?.DnsSearch?.length
+        ...(referenceControl.HostConfig?.DnsSearch?.length
           ? {
-              DnsSearch: structuredClone(referenceBackend.HostConfig.DnsSearch),
+              DnsSearch: structuredClone(referenceControl.HostConfig.DnsSearch),
             }
           : {}),
-        ...(referenceBackend.HostConfig?.DnsOptions?.length
+        ...(referenceControl.HostConfig?.DnsOptions?.length
           ? {
               DnsOptions: structuredClone(
-                referenceBackend.HostConfig.DnsOptions,
+                referenceControl.HostConfig.DnsOptions,
               ),
             }
           : {}),
@@ -1808,7 +2717,7 @@ export async function cleanupFinishedDockerWorkers(
       record.originalInstallation.docker
     ) {
       const planPrefix = record.plan.view.planId.slice(0, 12);
-      for (const [base, expectedOrigId] of [
+      const targets: readonly (readonly [string, string | undefined])[] = [
         [
           record.originalInstallation.docker.backendName,
           record.originalInstallation.docker.backendId,
@@ -1817,7 +2726,16 @@ export async function cleanupFinishedDockerWorkers(
           record.originalInstallation.docker.webName,
           record.originalInstallation.docker.webId,
         ],
-      ] as const) {
+        ...(record.originalInstallation.docker.updaterName
+          ? ([
+              [
+                record.originalInstallation.docker.updaterName,
+                record.originalInstallation.docker.updaterId,
+              ],
+            ] as const)
+          : []),
+      ];
+      for (const [base, expectedOrigId] of targets) {
         const prev = await engine.find(`${base}-previous-${planPrefix}`);
         if (prev) {
           if (expectedOrigId && prev.Id !== expectedOrigId) {
@@ -1838,6 +2756,7 @@ export async function cleanupFinishedDockerWorkers(
         `docker-prepared-${planPrefix}.json`,
         `docker-created-${planPrefix}.json`,
         `docker-tags-${planPrefix}.json`,
+        `docker-override-${planPrefix}.json`,
       ]) {
         const removedFile = await fs
           .rm(join(record.originalInstallation.stateDir, fileName), {

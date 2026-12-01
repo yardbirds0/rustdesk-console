@@ -50,6 +50,14 @@ export class Planner {
         code: 'JOB_ACTIVE',
         message: 'An update or recovery is already active.',
       });
+    const notices: Blocker[] = [];
+    if (this.installation.docker?.updaterName) {
+      notices.push({
+        code: 'LEGACY_UPDATER_CONTAINER',
+        message:
+          'This installation is running in 3-container compatibility mode and continues to support one-click updates. You can optionally switch to the 2-container docker-compose.yml to remove the dedicated updater container.',
+      });
+    }
     return {
       protocolVersion: 1,
       installationId: this.installation.installationId,
@@ -62,6 +70,7 @@ export class Planner {
         web: this.installation.current.web.version,
       },
       blockers,
+      ...(notices.length > 0 ? { notices } : {}),
       activeJobId: current && !terminal(current) ? current.view.jobId : null,
     };
   }

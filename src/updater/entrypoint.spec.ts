@@ -165,6 +165,47 @@ describe('host recover command schedules the existing supervised worker', () => 
     );
   });
 
+  test('control.accept rejects reusing an executed planId under a new idempotencyKey while preserving same-key replay', async () => {
+    const plan = await context.planner.create();
+    const firstKey = '11111111-2222-4333-8444-555555555555';
+    const secondKey = '66666666-7777-4888-9999-aaaaaaaaaaaa';
+    const first = await context.control.accept(
+      {
+        planId: plan.planId,
+        idempotencyKey: firstKey,
+        acknowledgeDowntime: true,
+      },
+      'admin-1',
+    );
+    // Same idempotencyKey returns the original job idempotently.
+    const replay = await context.control.accept(
+      {
+        planId: plan.planId,
+        idempotencyKey: firstKey,
+        acknowledgeDowntime: true,
+      },
+      'admin-1',
+    );
+    expect(replay.jobId).toBe(first.jobId);
+
+    // Once the first job terminates, reusing the same planId under a new idempotencyKey must be rejected.
+    const record = await context.store.job(first.jobId);
+    record.view.status = 'rolled_back';
+    record.view.finishedAt = '2026-01-01T00:00:00.000Z';
+    await context.store.saveJob(record);
+
+    await expect(
+      context.control.accept(
+        {
+          planId: plan.planId,
+          idempotencyKey: secondKey,
+          acknowledgeDowntime: true,
+        },
+        'admin-1',
+      ),
+    ).rejects.toMatchObject({ code: 'PLAN_ALREADY_USED' });
+  });
+
   test('control.listen in UID mode validates pre-existing custom parent directories without mutating their permissions', async () => {
     const originalSocketUid = process.env.SYSTEM_UPDATE_SOCKET_UID;
     process.env.SYSTEM_UPDATE_SOCKET_UID = '1000';
@@ -199,6 +240,59 @@ describe('host recover command schedules the existing supervised worker', () => 
       if (originalSocketUid === undefined)
         delete process.env.SYSTEM_UPDATE_SOCKET_UID;
       else process.env.SYSTEM_UPDATE_SOCKET_UID = originalSocketUid;
+    }
+  });
+
+  test('control.listen in GID mode validates pre-existing custom parent without mutating permissions and rejects symlinks', async () => {
+    const originalSocketUid = process.env.SYSTEM_UPDATE_SOCKET_UID;
+    const originalSocketGid = process.env.SYSTEM_UPDATE_SOCKET_GID;
+    delete process.env.SYSTEM_UPDATE_SOCKET_UID;
+    process.env.SYSTEM_UPDATE_SOCKET_GID = '1000';
+    const chmodSpy = jest.spyOn(fs, 'chmod').mockResolvedValue(undefined);
+    const chownSpy = jest.spyOn(fs, 'chown').mockResolvedValue(undefined);
+    const lstatSpy = jest.spyOn(fs, 'lstat').mockResolvedValue({
+      isDirectory: () => true,
+      isSymbolicLink: () => false,
+      uid: 0,
+      gid: 0,
+      mode: 0o041777,
+    } as Awaited<ReturnType<typeof fs.lstat>>);
+    const control = new UpdateControl(context.planner);
+    const customSock =
+      process.platform === 'win32'
+        ? `\\\\.\\pipe\\console-gid-parent-${Date.now()}`
+        : join(context.root, 'control.sock');
+    let server: Awaited<ReturnType<typeof control.listen>> | undefined;
+    try {
+      server = await control.listen(customSock);
+      expect(chmodSpy).toHaveBeenCalledTimes(1);
+      expect(chmodSpy).toHaveBeenCalledWith(customSock, 0o660);
+      expect(chownSpy).toHaveBeenCalledTimes(1);
+      expect(chownSpy).toHaveBeenCalledWith(customSock, 0, 1000);
+
+      lstatSpy.mockResolvedValueOnce({
+        isDirectory: () => true,
+        isSymbolicLink: () => true,
+        uid: 0,
+        gid: 0,
+        mode: 0o120777,
+      } as Awaited<ReturnType<typeof fs.lstat>>);
+      await expect(control.listen(customSock)).rejects.toMatchObject({
+        code: 'IPC_PARENT_UNSAFE',
+      });
+    } finally {
+      if (server) {
+        await new Promise<void>((res) => server!.close(() => res()));
+      }
+      lstatSpy.mockRestore();
+      chmodSpy.mockRestore();
+      chownSpy.mockRestore();
+      if (originalSocketUid === undefined)
+        delete process.env.SYSTEM_UPDATE_SOCKET_UID;
+      else process.env.SYSTEM_UPDATE_SOCKET_UID = originalSocketUid;
+      if (originalSocketGid === undefined)
+        delete process.env.SYSTEM_UPDATE_SOCKET_GID;
+      else process.env.SYSTEM_UPDATE_SOCKET_GID = originalSocketGid;
     }
   });
 });

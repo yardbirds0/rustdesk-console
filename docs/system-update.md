@@ -63,6 +63,30 @@ Mounting `/var/run/docker.sock` grants host container control even without
 `privileged: true`; protect `.env` and host mounts accordingly, or omit the
 socket mount if you prefer manual image updates.
 
+### Existing 3-container Compose installations (`1.12.x`)
+
+Existing deployments using the older 3-container `docker-compose.yml`
+(`rustdesk-console`, `rustdesk-console-web`, and `updater` with
+`CONSOLE_INSTALL_DIR`) do **not** need to edit their Compose configuration to
+keep using WebUI one-click updates:
+
+- Upgrading from `1.12.x` completes with the original `1.12.x` worker while the
+  new `updater` container provides handover compatibility on `control.sock`.
+- Once the legacy upgrade reaches a terminal state, `updater` hands over to the
+  unified Docker Engine updater daemon and continues managing future one-click
+  updates for `rustdesk-console`, `rustdesk-console-web`, and `updater`, while
+  keeping `docker-compose.override.yml` synchronized (and rolled back on
+  failure) so subsequent `docker compose up -d` invocations do not downgrade.
+- If a legacy `1.12.x` job is interrupted (including `running` or
+  `recovery_required` states) before handover completes, the `updater` container
+  stays in read-only standby; resume or recover that legacy job using the
+  original `1.12.x` release image before handing over.
+- If you later want to simplify down to the 2-container layout, replace
+  `docker-compose.yml` with the current 2-container template (which mounts
+  `/var/run/docker.sock` and `updater-state:/var/lib/rustdesk-console-updater`
+  on `rustdesk-console`), remove `docker-compose.override.yml`, and run
+  `docker compose up -d --remove-orphans`.
+
 ## Standard Linux installation
 
 Download the complete official backend archive matching the host CPU and libc,
@@ -120,10 +144,10 @@ never replays an old snapshot over newly accepted writes.
 An unprovable recovery (or a graceful host reboot that stops the Docker worker
 while `rustdesk-console` is stopped during switching) remains in recovery mode
 with maintenance active. On Linux, run `sudo rustdesk-console-recover JOB_UUID`;
-on Docker, run the backend image with its `/data`, updater state volume
-(`/var/lib/rustdesk-console-updater`), and Docker socket mounts plus
+on Docker (2-container layout), run the backend image with its `/data`, updater
+state volume (`/var/lib/rustdesk-console-updater`), and Docker socket mounts plus
 `-e SYSTEM_UPDATE_STATE_DIR=/var/lib/rustdesk-console-updater/state --system-update-mode=recover --job-id=JOB_UUID`
-(if the installation uses a custom Docker socket path instead of the default
+(for a 3-container compatibility deployment, mount `-v ${CONSOLE_INSTALL_DIR}:${CONSOLE_INSTALL_DIR}` and the Docker socket with `-e SYSTEM_UPDATE_STATE_DIR=${CONSOLE_INSTALL_DIR}/updater-state --system-update-mode=recover --job-id=JOB_UUID`; if the installation uses a custom Docker socket path instead of the default
 `/var/run/docker.sock`, mount that socket at its in-container path or pass
 `-e DOCKER_SOCKET=<in-container-socket-path>`).
 Do not start another job, delete locks, clear maintenance or replace data to hide

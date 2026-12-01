@@ -65,6 +65,8 @@ export interface Capabilities {
   database: DatabaseKind | null;
   current: { backend: string; web: string } | null;
   blockers: Blocker[];
+  /** Optional non-blocking informational notices (e.g. legacy 3-container compatibility mode). */
+  notices?: Blocker[];
   activeJobId: string | null;
 }
 export interface UpdatePlan {
@@ -172,6 +174,26 @@ export interface Installation {
         DriverOpts?: Record<string, string> | null;
       }
     >;
+    /** Present only in legacy 3-container Compose compatibility mode where a dedicated `updater` container hosts control IPC. */
+    updaterId?: string;
+    updaterName?: string;
+    updaterImage?: string;
+    updaterImageId?: string;
+    updaterUsesLatest?: boolean;
+    updaterNetworks?: Record<
+      string,
+      {
+        IPAMConfig?: Record<string, unknown> | null;
+        Aliases?: string[] | null;
+        DriverOpts?: Record<string, string> | null;
+      }
+    >;
+    overrideFile?: string;
+    composeServices?: {
+      backend: string;
+      web: string;
+      updater: string;
+    };
   };
   linux?: {
     /** 安装时登记环境/凭据文件摘要，内容只在本地读取且不进入 API。 */

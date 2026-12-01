@@ -170,13 +170,24 @@ export function validateInstallation(installation: Installation): void {
       );
   } else {
     const docker = installation.docker;
+    const validName = (value: unknown): value is string =>
+      typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9_.-]*$/.test(value);
     assert(
       docker &&
         typeof docker.socketPath === 'string' &&
         docker.socketPath.length > 0 &&
         !docker.socketPath.includes('\0') &&
-        /^[A-Za-z0-9][A-Za-z0-9_.-]*$/.test(docker.backendName) &&
-        /^[A-Za-z0-9][A-Za-z0-9_.-]*$/.test(docker.webName),
+        validName(docker.backendName) &&
+        validName(docker.webName) &&
+        (docker.updaterName === undefined || validName(docker.updaterName)) &&
+        (docker.overrideFile === undefined ||
+          (typeof docker.overrideFile === 'string' &&
+            isAbsolute(docker.overrideFile) &&
+            !docker.overrideFile.includes('\0'))) &&
+        (docker.composeServices === undefined ||
+          (validName(docker.composeServices.backend) &&
+            validName(docker.composeServices.web) &&
+            validName(docker.composeServices.updater))),
       'DOCKER_LAYOUT_UNSUPPORTED',
       'The Docker installation record is incomplete.',
     );
