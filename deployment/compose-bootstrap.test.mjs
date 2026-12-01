@@ -377,3 +377,66 @@ test('startLegacyCompatServer serves read-only IPC directly and clears activeJob
   assert.equal(caps.status, 200);
   assert.equal(caps.body.activeJobId, null);
 });
+
+test('compose-bootstrap stays in standby while a job file is unreadable and hands over only after it becomes readable and terminal', async (t) => {
+  const root = await fs.mkdtemp(join(tmpdir(), 'console-legacy-unreadable-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+
+  const stateDir = join(root, 'updater-state');
+  const jobsDir = join(stateDir, 'jobs');
+  await fs.mkdir(jobsDir, { recursive: true });
+  const jobId = randomUUID();
+  const jobFile = join(jobsDir, `${jobId}.json`);
+  // Corrupt / unreadable JSON must NOT trigger premature handover!
+  await fs.writeFile(jobFile, '{corrupt json', 'utf8');
+
+  let launched = 0;
+  let resolveLaunch;
+  const launchedPromise = new Promise((r) => {
+    resolveLaunch = r;
+  });
+  const socketPath = testSocketPath(root, 'unreadable');
+  const bootstrapPromise = runComposeBootstrap({
+    composeRoot: root,
+    stateDir,
+    socketPath,
+    maintenanceFile: join(root, 'updater-maintenance', 'maintenance.json'),
+    pollIntervalMs: 25,
+    signalSource: new EventEmitter(),
+    log: () => {},
+    launchDaemon: () => {
+      launched += 1;
+      resolveLaunch();
+      return { kill: () => {}, done: Promise.resolve(0) };
+    },
+  });
+
+  await new Promise((r) => setTimeout(r, 90));
+  assert.equal(launched, 0);
+
+  // Once the job record is readable and terminal, handover proceeds cleanly.
+  await fs.writeFile(
+    jobFile,
+    JSON.stringify({
+      view: {
+        protocolVersion: 1,
+        installationId: randomUUID(),
+        jobId,
+        planId: randomUUID(),
+        status: 'succeeded',
+        phase: 'committing',
+        components: [],
+        createdAt: '2026-12-01T00:00:00.000Z',
+        updatedAt: '2026-12-01T00:01:00.000Z',
+        finishedAt: '2026-12-01T00:01:00.000Z',
+        resultCode: 'UPDATED',
+        safeMessage: 'Done.',
+        recoveryGuidance: null,
+      },
+      originalInstallation: { compose: { projectName: 'legacy' } },
+    }),
+  );
+  await launchedPromise;
+  assert.equal(await bootstrapPromise, 0);
+  assert.equal(launched, 1);
+});

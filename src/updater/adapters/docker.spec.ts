@@ -1701,8 +1701,10 @@ describe('DockerDeployment end-to-end discovery, ACR update, and rollback', () =
       );
       // Simulate failure right after commit() writes docker-compose.override.yml (before commit_decided).
       const origCommit = deployment.commit.bind(deployment);
+      let overrideAfterCommit = '';
       jest.spyOn(deployment, 'commit').mockImplementation(async (p) => {
         await origCommit(p);
+        overrideAfterCommit = await fs.readFile(overrideFile, 'utf8');
         await execSql(
           join(legacyDataDir, 'rustdesk-console.db'),
           "UPDATE kv SET v = 'mutated-by-1.1.0' WHERE k = 'state';",
@@ -1735,6 +1737,13 @@ describe('DockerDeployment end-to-end discovery, ACR update, and rollback', () =
 
       const done = await store.job(accepted.jobId);
       expect(done.view.status).toBe('rolled_back');
+      // Confirm commit() actually wrote target digests to override before rollback reverted it.
+      expect(overrideAfterCommit).toContain(
+        `ghcr.io/databk/rustdesk-console@sha256:${shaV2}`,
+      );
+      expect(overrideAfterCommit).toContain(
+        `ghcr.io/databk/rustdesk-console-web@sha256:${shaV2}`,
+      );
 
       // All 3 original containers restored & running!
       expect(findByRef('synology-rustdesk-console-1')?.Id).toBe(origBackendId);

@@ -55,29 +55,59 @@ async function readJsonSafe(path) {
   }
 }
 
-export async function loadCurrentJob(stateDir) {
+async function readJsonStrict(path) {
   try {
-    const entries = await fs.readdir(join(stateDir, 'jobs'));
-    const records = (
-      await Promise.all(
-        entries
-          .filter(
-            (name) =>
-              name.endsWith('.json') && UUID.test(name.replace(/\.json$/, '')),
-          )
-          .map((name) => readJsonSafe(join(stateDir, 'jobs', name))),
-      )
-    ).filter((record) => record?.view?.jobId && record?.view?.createdAt);
-    records.sort((a, b) =>
-      String(b.view.createdAt).localeCompare(String(a.view.createdAt)),
-    );
-    const active = records.find(
-      (record) => !TERMINAL_STATUSES.has(record.view.status),
-    );
-    return active ?? records[0] ?? null;
-  } catch {
-    return null;
+    return { status: 'ok', value: JSON.parse(await fs.readFile(path, 'utf8')) };
+  } catch (error) {
+    if (error && typeof error === 'object' && error.code === 'ENOENT') {
+      return { status: 'missing', value: null };
+    }
+    return { status: 'error', value: null };
   }
+}
+
+export async function inspectLegacyJobs(stateDir) {
+  let entries;
+  try {
+    entries = await fs.readdir(join(stateDir, 'jobs'));
+  } catch (error) {
+    if (error && typeof error === 'object' && error.code === 'ENOENT') {
+      return { status: 'ok', current: null };
+    }
+    return { status: 'unreadable', current: null };
+  }
+  const records = [];
+  let unreadable = false;
+  for (const name of entries) {
+    if (!name.endsWith('.json') || !UUID.test(name.replace(/\.json$/, ''))) {
+      continue;
+    }
+    const res = await readJsonStrict(join(stateDir, 'jobs', name));
+    if (res.status === 'missing') continue;
+    if (res.status === 'error' || !res.value?.view?.jobId || !res.value?.view?.createdAt) {
+      unreadable = true;
+      continue;
+    }
+    records.push(res.value);
+  }
+  records.sort((a, b) =>
+    String(b.view.createdAt).localeCompare(String(a.view.createdAt)),
+  );
+  const active = records.find(
+    (record) => !TERMINAL_STATUSES.has(record.view.status),
+  );
+  if (unreadable && !active) {
+    return { status: 'unreadable', current: records[0] ?? null };
+  }
+  return {
+    status: unreadable ? 'unreadable' : 'ok',
+    current: active ?? records[0] ?? null,
+  };
+}
+
+export async function loadCurrentJob(stateDir) {
+  const inspected = await inspectLegacyJobs(stateDir);
+  return inspected.current;
 }
 
 export function isPendingLegacyComposeJob(record) {
@@ -485,8 +515,10 @@ export async function runComposeBootstrap(options = {}) {
   signalSource.once('SIGINT', onInt);
 
   try {
-    const initialJob = await loadCurrentJob(context.stateDir);
-    if (isPendingLegacyComposeJob(initialJob)) {
+    const initialState = await inspectLegacyJobs(context.stateDir);
+    const shouldStayInStandby = (state) =>
+      state.status === 'unreadable' || isPendingLegacyComposeJob(state.current);
+    if (shouldStayInStandby(initialState)) {
       activeServer = await startLegacyCompatServer({
         ...options,
         socketPath: context.socketPath,
@@ -494,11 +526,13 @@ export async function runComposeBootstrap(options = {}) {
         installationFile: context.installationFile,
       });
       log(
-        'Legacy Compose updater handover standby active; waiting for active legacy job to finish.',
+        initialState.status === 'unreadable'
+          ? 'Legacy Compose updater standby active; waiting for unreadable job state to become readable.'
+          : 'Legacy Compose updater handover standby active; waiting for active legacy job to finish.',
       );
       while (!stopRequested) {
-        const current = await loadCurrentJob(context.stateDir);
-        if (!isPendingLegacyComposeJob(current)) break;
+        const currentState = await inspectLegacyJobs(context.stateDir);
+        if (!shouldStayInStandby(currentState)) break;
         await new Promise((resolveWait) => {
           const timer = setTimeout(() => {
             if (wakeWaiter === onWake) wakeWaiter = null;

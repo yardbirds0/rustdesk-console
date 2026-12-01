@@ -362,7 +362,7 @@ async function isRegularFile(filePath: string): Promise<boolean> {
 
 async function isManagedImageOnlyOverride(
   filePath: string,
-  allowedServices: ReadonlySet<string>,
+  requiredServices: readonly string[],
 ): Promise<boolean> {
   if (!(await isRegularFile(filePath))) return false;
   try {
@@ -378,9 +378,10 @@ async function isManagedImageOnlyOverride(
       return false;
     }
     const entries = Object.entries(services as Record<string, unknown>);
-    if (entries.length === 0) return false;
+    const requiredSet = new Set(requiredServices);
+    if (entries.length !== requiredSet.size) return false;
     return entries.every(([svcName, svcDef]) => {
-      if (!allowedServices.has(svcName)) return false;
+      if (!requiredSet.has(svcName)) return false;
       if (!svcDef || typeof svcDef !== 'object' || Array.isArray(svcDef)) {
         return false;
       }
@@ -401,9 +402,13 @@ async function isManagedImageOnlyOverride(
 async function detectLegacyOverrideFile(
   control: DockerContainer,
   composeRoot: string,
-  allowedServices: ReadonlySet<string>,
+  requiredServices: readonly string[],
+  recordedOverrideFile?: string,
 ): Promise<string | undefined> {
   const normalizedRoot = normalizePosixPath(composeRoot);
+  const matchesRecordedOwnership = (candidate: string): boolean =>
+    !recordedOverrideFile ||
+    resolve(candidate) === resolve(recordedOverrideFile);
   const recorded =
     control.Config.Labels?.['com.docker.compose.project.config_files'];
   if (recorded && recorded.trim().length > 0) {
@@ -422,7 +427,10 @@ async function detectLegacyOverrideFile(
         continue;
       }
       const candidate = join(composeRoot, base);
-      if (await isManagedImageOnlyOverride(candidate, allowedServices)) {
+      if (
+        matchesRecordedOwnership(candidate) &&
+        (await isManagedImageOnlyOverride(candidate, requiredServices))
+      ) {
         return candidate;
       }
     }
@@ -432,11 +440,27 @@ async function detectLegacyOverrideFile(
   }
   for (const name of LEGACY_OVERRIDE_NAMES) {
     const candidate = join(composeRoot, name);
-    if (await isManagedImageOnlyOverride(candidate, allowedServices)) {
+    if (
+      matchesRecordedOwnership(candidate) &&
+      (await isManagedImageOnlyOverride(candidate, requiredServices))
+    ) {
       return candidate;
     }
   }
   return undefined;
+}
+
+function resolveVolumeSubpath(
+  container: DockerContainer,
+  destination: string,
+): string {
+  const normDest = normalizePosixPath(destination);
+  const configured = (container.HostConfig?.Mounts ?? []).find(
+    (item) => normalizePosixPath(item.Target) === normDest,
+  );
+  const raw = configured?.VolumeOptions?.Subpath?.trim() ?? '';
+  if (!raw) return '';
+  return posix.normalize(raw.replace(/\\/g, '/')).replace(/^\/+/, '');
 }
 
 function resolveDataDirInControl(
@@ -486,14 +510,35 @@ function resolveDataDirInControl(
       : resolve(best.Destination);
   }
   if (backendMount.Type === 'volume' && backendMount.Name) {
-    const match = (control.Mounts ?? []).find(
-      (mount) =>
-        mount.Type === 'volume' && mount.RW && mount.Name === backendMount.Name,
+    const backendSubpath = resolveVolumeSubpath(
+      backend,
+      backendMount.Destination,
     );
-    if (!match) return null;
-    return subRel
-      ? resolve(match.Destination, ...subRel.split('/'))
-      : resolve(match.Destination);
+    const backendVolPath = posix.resolve('/', backendSubpath, subRel || '.');
+    for (const mount of control.Mounts ?? []) {
+      if (
+        mount.Type !== 'volume' ||
+        !mount.RW ||
+        mount.Name !== backendMount.Name
+      ) {
+        continue;
+      }
+      const controlSubpath = resolveVolumeSubpath(control, mount.Destination);
+      const controlVolRoot = posix.resolve('/', controlSubpath || '.');
+      if (
+        backendVolPath !== controlVolRoot &&
+        !backendVolPath.startsWith(
+          controlVolRoot === '/' ? '/' : `${controlVolRoot}/`,
+        )
+      ) {
+        continue;
+      }
+      const relFromControl = posix.relative(controlVolRoot, backendVolPath);
+      return relFromControl
+        ? resolve(mount.Destination, ...relFromControl.split('/'))
+        : resolve(mount.Destination);
+    }
+    return null;
   }
   return null;
 }
@@ -715,16 +760,20 @@ async function ensureInstallationId(stateDir: string): Promise<string> {
   } catch (error) {
     if (!missing(error)) throw error;
   }
+  let legacyId: string | undefined;
   try {
     const persisted = await readJson<{ installationId: string }>(
       join(stateDir, 'installation.json'),
     );
     if (persisted?.installationId && UUID.test(persisted.installationId)) {
-      await atomicWrite(idFile, { installationId: persisted.installationId });
-      return persisted.installationId;
+      legacyId = persisted.installationId;
     }
   } catch {
     /* Ignore absent or unreadable legacy installation.json and mint a new ID. */
+  }
+  if (legacyId) {
+    await atomicWrite(idFile, { installationId: legacyId });
+    return legacyId;
   }
   const created = randomUUID();
   await atomicWrite(idFile, { installationId: created });
@@ -1202,11 +1251,12 @@ export async function discoverDockerInstallation(options?: {
     };
   }
 
-  let persisted: Installation | null = null;
+  let persisted:
+    (Installation & { compose?: { overrideFile?: string } }) | null = null;
   try {
-    persisted = await readJson<Installation>(
-      join(stateDir, 'installation.json'),
-    );
+    persisted = await readJson<
+      Installation & { compose?: { overrideFile?: string } }
+    >(join(stateDir, 'installation.json'));
   } catch {
     persisted = null;
   }
@@ -1269,19 +1319,16 @@ export async function discoverDockerInstallation(options?: {
               'updater',
           }
         : undefined;
-    const allowedOverrideServices = new Set(
-      composeServices
-        ? [
-            composeServices.backend,
-            composeServices.web,
-            composeServices.updater,
-          ]
-        : ['rustdesk-console', 'rustdesk-console-web', 'updater'],
-    );
+    const requiredOverrideServices = composeServices
+      ? [composeServices.backend, composeServices.web, composeServices.updater]
+      : ['rustdesk-console', 'rustdesk-console-web', 'updater'];
+    const recordedOverrideFile =
+      persisted?.docker?.overrideFile ?? persisted?.compose?.overrideFile;
     const overrideFile = await detectLegacyOverrideFile(
       control,
       composeRoot,
-      allowedOverrideServices,
+      requiredOverrideServices,
+      recordedOverrideFile,
     );
     legacyDockerFields = {
       updaterId: control.Id,
@@ -1480,15 +1527,20 @@ export class DockerDeployment implements DeploymentAdapter {
     }
   }
 
-  private async readOverrideBackup(
-    planId: string,
-  ): Promise<{ existed: boolean; content: string | null } | null> {
+  private async readOverrideBackup(planId: string): Promise<{
+    existed: boolean;
+    content: string | null;
+    writtenContent?: string;
+  } | null> {
     try {
-      return await readJson<{ existed: boolean; content: string | null }>(
-        this.overrideBackupPath(planId),
-      );
-    } catch {
-      return null;
+      return await readJson<{
+        existed: boolean;
+        content: string | null;
+        writtenContent?: string;
+      }>(this.overrideBackupPath(planId));
+    } catch (error: unknown) {
+      if (missing(error)) return null;
+      throw error;
     }
   }
 
@@ -2066,6 +2118,7 @@ export class DockerDeployment implements DeploymentAdapter {
     }
 
     if (overrideBackup && origDocker?.overrideFile) {
+      let currentContent: string | null = null;
       try {
         const stat = await fs.lstat(origDocker.overrideFile);
         assert(
@@ -2073,8 +2126,20 @@ export class DockerDeployment implements DeploymentAdapter {
           'INSTALLATION_PERMISSIONS',
           'The Compose override file must be a regular non-symlink file.',
         );
+        currentContent = await fs.readFile(origDocker.overrideFile, 'utf8');
       } catch (error: unknown) {
         if (!missing(error)) throw error;
+      }
+      if (
+        overrideBackup.writtenContent !== undefined &&
+        currentContent !== null &&
+        currentContent !== overrideBackup.writtenContent &&
+        currentContent !== overrideBackup.content
+      ) {
+        throw new UpdateError(
+          'CONFIGURATION_DRIFT',
+          'The Compose override file was modified externally after commit and will not be overwritten during rollback.',
+        );
       }
       if (
         overrideBackup.existed &&
@@ -2234,11 +2299,28 @@ export class DockerDeployment implements DeploymentAdapter {
     const changed = plan.view.components.some(
       (c) => c.component === component && c.action === 'update',
     );
+    const liveImage = liveContainer.Config.Image ?? '';
+    const target = plan.targets[component];
     if (!changed) {
-      return liveContainer.Config.Image || configuredImage;
+      if (liveImage.includes('@sha256:')) return liveImage;
+      if (target.manifest.releaseId > 0) {
+        const source = parseOfficialImage(
+          liveImage || configuredImage,
+          component,
+        );
+        if (source) {
+          if (source.registry === 'acr') {
+            return target.artifact.acrSha256
+              ? `${source.repository}@sha256:${target.artifact.acrSha256}`
+              : targetImageReference(source, target.version);
+          }
+          return `${source.repository}@sha256:${target.artifact.sha256}`;
+        }
+        return target.artifact.url;
+      }
+      return liveImage || configuredImage;
     }
     const source = parseOfficialImage(configuredImage, component);
-    const target = plan.targets[component];
     if (!source) return target.artifact.url;
     if (source.registry === 'acr') {
       return target.artifact.acrSha256
@@ -2313,40 +2395,11 @@ export class DockerDeployment implements DeploymentAdapter {
       this.settings.overrideFile &&
       this.settings.composeServices
     ) {
-      const allowedServices = new Set([
+      const requiredServices = [
         this.settings.composeServices.backend,
         this.settings.composeServices.web,
         this.settings.composeServices.updater,
-      ]);
-      const existingBackup = await this.readOverrideBackup(plan.view.planId);
-      if (!existingBackup) {
-        let existed = false;
-        let content: string | null = null;
-        try {
-          const stat = await fs.lstat(this.settings.overrideFile);
-          assert(
-            stat.isFile() && !stat.isSymbolicLink(),
-            'INSTALLATION_PERMISSIONS',
-            'The Compose override file must be a regular non-symlink file.',
-          );
-          assert(
-            await isManagedImageOnlyOverride(
-              this.settings.overrideFile,
-              allowedServices,
-            ),
-            'CONFIGURATION_DRIFT',
-            'The Compose override file contains custom non-image settings and will not be overwritten automatically.',
-          );
-          existed = true;
-          content = await fs.readFile(this.settings.overrideFile, 'utf8');
-        } catch (error: unknown) {
-          if (!missing(error)) throw error;
-        }
-        await atomicWrite(this.overrideBackupPath(plan.view.planId), {
-          existed,
-          content,
-        });
-      }
+      ];
       const backendOverride = this.overrideImageRef(
         'backend',
         plan,
@@ -2364,9 +2417,10 @@ export class DockerDeployment implements DeploymentAdapter {
       );
       const updaterOverride = backendChanged
         ? backendOverride
-        : updater.Config.Image || this.settings.updaterImage || backendOverride;
-      await atomicWrite(
-        this.settings.overrideFile,
+        : updater.Config.Image?.includes('@sha256:')
+          ? updater.Config.Image
+          : backendOverride;
+      const nextOverrideContent = `${JSON.stringify(
         {
           services: {
             [this.settings.composeServices.backend]: {
@@ -2378,6 +2432,42 @@ export class DockerDeployment implements DeploymentAdapter {
             },
           },
         },
+        null,
+        2,
+      )}\n`;
+      const existingBackup = await this.readOverrideBackup(plan.view.planId);
+      if (!existingBackup) {
+        let existed = false;
+        let content: string | null = null;
+        try {
+          const stat = await fs.lstat(this.settings.overrideFile);
+          assert(
+            stat.isFile() && !stat.isSymbolicLink(),
+            'INSTALLATION_PERMISSIONS',
+            'The Compose override file must be a regular non-symlink file.',
+          );
+          assert(
+            await isManagedImageOnlyOverride(
+              this.settings.overrideFile,
+              requiredServices,
+            ),
+            'CONFIGURATION_DRIFT',
+            'The Compose override file contains custom non-image settings and will not be overwritten automatically.',
+          );
+          existed = true;
+          content = await fs.readFile(this.settings.overrideFile, 'utf8');
+        } catch (error: unknown) {
+          if (!missing(error)) throw error;
+        }
+        await atomicWrite(this.overrideBackupPath(plan.view.planId), {
+          existed,
+          content,
+          writtenContent: nextOverrideContent,
+        });
+      }
+      await atomicWriteText(
+        this.settings.overrideFile,
+        nextOverrideContent,
         0o644,
       );
     }

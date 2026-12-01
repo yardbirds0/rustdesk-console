@@ -81,10 +81,13 @@ keep using WebUI one-click updates:
   `recovery_required` states) before handover completes, the `updater` container
   stays in read-only standby; resume or recover that legacy job using the
   original `1.12.x` release image before handing over.
-- If you later want to simplify down to the 2-container layout, replace
-  `docker-compose.yml` with the current 2-container template (which mounts
-  `/var/run/docker.sock` and `updater-state:/var/lib/rustdesk-console-updater`
-  on `rustdesk-console`), remove `docker-compose.override.yml`, and run
+- If you later want to simplify down to the 2-container layout, first finish or
+  recover any active or failed job in the 3-container layout (retaining its
+  journal and backups until recovery completes) and confirm maintenance is
+  clear. Then replace `docker-compose.yml` with the current 2-container template
+  (which mounts `/var/run/docker.sock` and
+  `updater-state:/var/lib/rustdesk-console-updater` on `rustdesk-console`),
+  remove `docker-compose.override.yml`, and run
   `docker compose up -d --remove-orphans`.
 
 ## Standard Linux installation
