@@ -211,7 +211,5 @@ export async function commitInstallation(
 ): Promise<void> {
   const next = structuredClone(installation);
   next.current = plan.targets;
-  if (next.compose)
-    next.compose.workerImage = plan.targets.backend.artifact.url;
   await atomicWrite(installationPath(), next);
 }
