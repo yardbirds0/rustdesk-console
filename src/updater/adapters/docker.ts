@@ -23,6 +23,7 @@ import {
   DockerContainer,
   DockerEndpoint,
   DockerEngine,
+  hasDynamicPublishedPorts,
   parseOfficialImage,
   type PlatformDigestResolver,
   replacementConfig,
@@ -35,18 +36,14 @@ import {
 } from './docker-discovery';
 import {
   buildCommittedInstallation,
-  extractActivePorts,
   findDockerSocketMount,
   type ManagedRole,
-  normalizePreparedEntry,
   type OverrideBackup,
   type PreparedImageEntry,
-  type PreparedImageRecord,
   readOptionalJson,
   resolveVerifiedDigestRef,
   restoreManagedOverride,
   restoreTagMutations,
-  type SavedPortsMap,
   syncLatestTags,
   syncManagedOverride,
   type TagMutation,
@@ -54,25 +51,21 @@ import {
 import {
   collectLatestTagTargets,
   detectSelfContainerId,
-  findPairedBackendContainer,
-  findPairedWebContainer,
+  detectUnsupportedOrchestrator,
   resolvePeerHttpOrigin,
+  TRACKS_LATEST_LABEL,
   validateDeploymentDefinitionSync,
 } from './docker-topology';
 import {
   cleanupFinishedDockerWorkers,
   isDockerWorkerAlive,
   startDockerWorker,
-  verifyInContainerDaemon,
 } from './docker-worker';
 
 export {
   cleanupFinishedDockerWorkers,
-  detectSelfContainerId,
   discoverDockerInstallation,
   findDockerSocketMount,
-  findPairedBackendContainer,
-  findPairedWebContainer,
   resolvePeerHttpOrigin,
 };
 export type { DiscoveredDockerContext };
@@ -103,14 +96,23 @@ export class DockerDeployment implements DeploymentAdapter {
       new DockerEngine(process.env.DOCKER_SOCKET || this.settings.socketPath);
   }
 
-  private isThreeContainer(): boolean {
-    return Boolean(this.settings.updaterName);
+  private assertMutationAllowed(): void {
+    if (this.discoveryBlockers.length > 0) {
+      assert(
+        false,
+        this.discoveryBlockers[0].code,
+        this.discoveryBlockers[0].message,
+      );
+    }
+    assert(
+      this.settings.updaterName && this.settings.updaterId,
+      'DOCKER_LAYOUT_UNSUPPORTED',
+      'Automatic Docker updates require a verified dedicated updater container.',
+    );
   }
 
   private managedRoles(): ManagedRole[] {
-    return this.isThreeContainer()
-      ? ['backend', 'web', 'updater']
-      : ['backend', 'web'];
+    return ['backend', 'web', 'updater'];
   }
 
   private roleContainerName(role: ManagedRole): string {
@@ -216,7 +218,6 @@ export class DockerDeployment implements DeploymentAdapter {
     version: string;
     preparedImage: PreparedImageEntry;
     createdIds: Partial<Record<ManagedRole, string>>;
-    savedPorts?: SavedPortsMap;
     stopBeforeRename?: boolean;
   }): Promise<string> {
     const {
@@ -226,7 +227,6 @@ export class DockerDeployment implements DeploymentAdapter {
       version,
       preparedImage,
       createdIds,
-      savedPorts,
       stopBeforeRename = false,
     } = params;
     const liveName = this.roleContainerName(role);
@@ -242,9 +242,6 @@ export class DockerDeployment implements DeploymentAdapter {
     );
     const verifiedImageId = preparedImage.imageId;
     const nextImage = await this.engine.image(verifiedImageId);
-    // Prefer creating directly from the verified immutable repo digest saved by
-    // `prepare()`. Fall back to tagging `<repo>:<version>` only when resuming an
-    // older prepared record that stored only an image ID.
     let nextImageRef = preparedImage.imageRef;
     if (!nextImageRef) {
       nextImageRef = targetImageReference(source, version);
@@ -262,7 +259,13 @@ export class DockerDeployment implements DeploymentAdapter {
       oldImage.Config ?? {},
       nextImage.Config ?? {},
       nextImageRef,
-      savedPorts?.[current.Id],
+      {
+        nextImageId: verifiedImageId,
+        extraLabels:
+          !this.settings.overrideFile && this.tracksLatestTag(role)
+            ? { [TRACKS_LATEST_LABEL]: source.repository }
+            : undefined,
+      },
     );
 
     const stalePrev = await this.engine.find(prevName);
@@ -373,6 +376,7 @@ export class DockerDeployment implements DeploymentAdapter {
         }),
       );
     }
+    this.assertMutationAllowed();
     const payload: Record<string, unknown> = {
       installationId: this.installation.installationId,
     };
@@ -389,12 +393,29 @@ export class DockerDeployment implements DeploymentAdapter {
       return [...this.discoveryBlockers];
     }
     try {
+      this.assertMutationAllowed();
       const inspected: Partial<Record<ManagedRole, DockerContainer>> = {};
       for (const role of this.managedRoles()) {
         const container = await this.engine.inspect(
           this.roleContainerName(role),
         );
         inspected[role] = container;
+        const orchestrator = detectUnsupportedOrchestrator(container);
+        assert(
+          !orchestrator,
+          'DEPLOYMENT_ORCHESTRATOR_UNSUPPORTED',
+          `Automatic updates are not supported for ${orchestrator}-managed containers; update through your orchestrator instead.`,
+        );
+        assert(
+          container.HostConfig?.AutoRemove !== true,
+          'DEPLOYMENT_AUTOREMOVE_UNSUPPORTED',
+          `The ${role} container has AutoRemove (--rm) enabled and cannot be stopped or rolled back safely. Recreate it without --rm before updating.`,
+        );
+        assert(
+          !hasDynamicPublishedPorts(container),
+          'DEPLOYMENT_DYNAMIC_PORTS_UNSUPPORTED',
+          `The ${role} container uses dynamically allocated host ports. Switch to fixed host port bindings before using automatic updates.`,
+        );
         assert(
           container.State.Running,
           'DEPLOYMENT_CONTAINER_STOPPED',
@@ -408,12 +429,11 @@ export class DockerDeployment implements DeploymentAdapter {
         );
       }
       const syncBlockers: Blocker[] = [];
-      const control = inspected.updater ?? inspected.backend;
-      if (control) {
+      if (inspected.updater) {
         await validateDeploymentDefinitionSync({
           engine: this.engine,
           installation: this.installation,
-          control,
+          control: inspected.updater,
           backend: inspected.backend ?? null,
           web: inspected.web ?? null,
           discoveryBlockers: syncBlockers,
@@ -426,6 +446,7 @@ export class DockerDeployment implements DeploymentAdapter {
   }
 
   async prepare(plan: PersistedPlan): Promise<void> {
+    this.assertMutationAllowed();
     const prepared: Partial<Record<Component, PreparedImageEntry>> = {};
     for (const change of plan.view.components.filter(
       (item) => item.action === 'update',
@@ -469,6 +490,7 @@ export class DockerDeployment implements DeploymentAdapter {
   }
 
   async stopApplications(): Promise<void> {
+    this.assertMutationAllowed();
     const activeJob = await new UpdateStore(this.installation.stateDir)
       .current()
       .catch(() => null);
@@ -479,13 +501,14 @@ export class DockerDeployment implements DeploymentAdapter {
         )
       : {};
     const inspected: DockerContainer[] = [];
-    const rolesToCheck: ManagedRole[] = this.isThreeContainer()
-      ? ['web', 'backend', 'updater']
-      : ['web', 'backend'];
-
-    for (const role of rolesToCheck) {
+    for (const role of ['web', 'backend', 'updater'] as const) {
       const existing = await this.engine.find(this.roleContainerName(role));
       if (!existing) continue;
+      assert(
+        existing.HostConfig?.AutoRemove !== true,
+        'DEPLOYMENT_AUTOREMOVE_UNSUPPORTED',
+        `The ${role} container has AutoRemove (--rm) enabled and will not be stopped automatically.`,
+      );
       const allowedIds = new Set<string>(
         [this.roleRecordedIds(role).id, createdIds[role]].filter(
           (id): id is string => Boolean(id),
@@ -503,15 +526,7 @@ export class DockerDeployment implements DeploymentAdapter {
       if (role !== 'updater') inspected.push(existing);
     }
 
-    const portsPath = join(this.installation.stateDir, 'docker-ports.json');
-    const savedPorts = await readOptionalJson<SavedPortsMap>(portsPath, {});
     for (const existing of inspected) {
-      const activePorts = extractActivePorts(existing);
-      if (activePorts) {
-        savedPorts[existing.Id] = activePorts;
-        // Flush BEFORE stopping so a failure on the next container cannot lose dynamic ports.
-        await atomicWrite(portsPath, savedPorts);
-      }
       await this.engine.stop(existing.Id);
     }
   }
@@ -519,9 +534,9 @@ export class DockerDeployment implements DeploymentAdapter {
   private async resolvePreparedImage(
     component: Component,
     version: string,
-    prepared: Partial<Record<Component, PreparedImageRecord>>,
+    prepared: Partial<Record<Component, PreparedImageEntry>>,
   ): Promise<PreparedImageEntry> {
-    const entry = normalizePreparedEntry(prepared[component]);
+    const entry = prepared[component];
     if (entry) return entry;
     const source = parseOfficialImage(
       this.roleConfiguredImage(component),
@@ -539,16 +554,13 @@ export class DockerDeployment implements DeploymentAdapter {
   }
 
   async switchApplications(plan: PersistedPlan): Promise<void> {
+    this.assertMutationAllowed();
     const prepared = await readOptionalJson<
-      Partial<Record<Component, PreparedImageRecord>>
+      Partial<Record<Component, PreparedImageEntry>>
     >(this.planStatePath('docker-prepared', plan.view.planId), {});
     const createdIds = await readOptionalJson<
       Partial<Record<ManagedRole, string>>
     >(this.planStatePath('docker-created', plan.view.planId), {});
-    const savedPorts = await readOptionalJson<SavedPortsMap>(
-      join(this.installation.stateDir, 'docker-ports.json'),
-      {},
-    );
     for (const change of plan.view.components.filter(
       (item) => item.action === 'update',
     )) {
@@ -565,12 +577,12 @@ export class DockerDeployment implements DeploymentAdapter {
         version: target.version,
         preparedImage,
         createdIds,
-        savedPorts,
       });
     }
   }
 
   async startApplications(): Promise<void> {
+    this.assertMutationAllowed();
     await this.engine.start(this.settings.backendName);
     await this.engine.start(this.settings.webName);
   }
@@ -593,7 +605,7 @@ export class DockerDeployment implements DeploymentAdapter {
 
     if (!restored) {
       const prepared = await readOptionalJson<
-        Partial<Record<Component, PreparedImageRecord>>
+        Partial<Record<Component, PreparedImageEntry>>
       >(this.planStatePath('docker-prepared', plan.view.planId), {});
       for (const change of plan.view.components.filter(
         (c) => c.action === 'update',
@@ -629,22 +641,14 @@ export class DockerDeployment implements DeploymentAdapter {
   }
 
   async updateHelper(plan: PersistedPlan): Promise<void> {
+    this.assertMutationAllowed();
     const expected = plan.targets.backend;
-    if (!this.isThreeContainer()) {
-      await verifyInContainerDaemon({
-        engine: this.engine,
-        installation: this.installation,
-        settings: this.settings,
-        expected,
-      });
-      return;
-    }
     const backendUpdated = plan.view.components.some(
       (c) => c.component === 'backend' && c.action === 'update',
     );
     if (backendUpdated) {
       const prepared = await readOptionalJson<
-        Partial<Record<Component, PreparedImageRecord>>
+        Partial<Record<Component, PreparedImageEntry>>
       >(this.planStatePath('docker-prepared', plan.view.planId), {});
       const createdIds = await readOptionalJson<
         Partial<Record<ManagedRole, string>>
@@ -669,6 +673,7 @@ export class DockerDeployment implements DeploymentAdapter {
   }
 
   async restoreDeployment(record: JobRecord): Promise<void> {
+    this.assertMutationAllowed();
     const planId = record.plan.view.planId;
     const origDocker = record.originalInstallation.docker;
     const createdIds = await readOptionalJson<
@@ -725,14 +730,13 @@ export class DockerDeployment implements DeploymentAdapter {
   }
 
   async commit(plan: PersistedPlan): Promise<void> {
+    this.assertMutationAllowed();
     // Keep `-previous-` rollback containers intact until `commit_decided` and
     // `status = 'succeeded'` are durably persisted; `cleanupFinishedDockerWorkers`
     // retires them safely once the job reaches terminal `succeeded`.
     const backend = await this.engine.inspect(this.settings.backendName);
     const web = await this.engine.inspect(this.settings.webName);
-    const updater = this.isThreeContainer()
-      ? await this.engine.inspect(this.settings.updaterName!)
-      : null;
+    const updater = await this.engine.inspect(this.settings.updaterName!);
     await syncLatestTags({
       engine: this.engine,
       mutationsPath: this.planStatePath('docker-tags', plan.view.planId),
@@ -746,19 +750,17 @@ export class DockerDeployment implements DeploymentAdapter {
       }),
     });
 
-    if (updater) {
-      await syncManagedOverride({
-        plan,
-        settings: this.settings,
-        overrideBackupPath: this.planStatePath(
-          'docker-override',
-          plan.view.planId,
-        ),
-        backend,
-        web,
-        updater,
-      });
-    }
+    await syncManagedOverride({
+      plan,
+      settings: this.settings,
+      overrideBackupPath: this.planStatePath(
+        'docker-override',
+        plan.view.planId,
+      ),
+      backend,
+      web,
+      updater,
+    });
 
     const next = buildCommittedInstallation({
       installation: this.installation,
@@ -784,6 +786,7 @@ export class DockerDeployment implements DeploymentAdapter {
   }
 
   async startWorker(jobId: string): Promise<void> {
+    this.assertMutationAllowed();
     await startDockerWorker({
       engine: this.engine,
       installation: this.installation,

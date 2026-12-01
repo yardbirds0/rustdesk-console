@@ -51,11 +51,14 @@ export class Planner {
         message: 'An update or recovery is already active.',
       });
     const notices: Blocker[] = [];
-    if (this.installation.docker?.updaterName) {
+    if (
+      this.installation.docker?.legacyComposeRoot ||
+      this.installation.docker?.overrideFile
+    ) {
       notices.push({
         code: 'LEGACY_UPDATER_CONTAINER',
         message:
-          'This installation is running in 3-container compatibility mode and continues to support one-click updates. You can optionally switch to the 2-container docker-compose.yml to remove the dedicated updater container.',
+          'This installation is running in legacy 1.12 Compose compatibility mode and continues to support one-click updates. You can optionally switch to the zero-config updater profile without CONSOLE_INSTALL_DIR or docker-compose.override.yml.',
       });
     }
     return {

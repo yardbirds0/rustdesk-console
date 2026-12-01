@@ -2,6 +2,7 @@ import { dirname, join, resolve } from 'node:path';
 import {
   Blocker,
   Component,
+  DatabaseConfig,
   Installation,
   InstalledComponent,
   Platform,
@@ -15,6 +16,7 @@ import { HealthReader, readHealth } from './common';
 import {
   DockerContainer,
   DockerEngine,
+  hasDynamicPublishedPorts,
   parseOfficialImage,
 } from './docker-engine';
 import {
@@ -31,9 +33,9 @@ import {
 } from './docker-state';
 import {
   detectSelfContainerId,
+  detectUnsupportedOrchestrator,
   findPairedBackendContainer,
   findPairedWebContainer,
-  inferContainerPort,
   resolveDataDirInControl,
   resolvePeerHttpOrigin,
   tracksContainerLatestTag,
@@ -79,47 +81,48 @@ function mapDockerArch(daemonArch: string | undefined): 'x64' | 'arm64' {
   );
 }
 
-function resolveInitialPaths(
-  options?: DiscoverDockerOptions,
-): ResolvedDockerPaths {
+function resolveDockerPaths(params: {
+  options?: DiscoverDockerOptions;
+  selfEnv?: Record<string, string>;
+  composeRoot?: string;
+}): ResolvedDockerPaths {
+  const { options, selfEnv = {}, composeRoot } = params;
+  const readVar = (key: string): string | undefined =>
+    process.env[key] ?? selfEnv[key];
   const socketPath =
     options?.socketPath ?? process.env.DOCKER_SOCKET ?? '/var/run/docker.sock';
-  const envComposeRoot =
-    options?.composeRoot ?? process.env.SYSTEM_UPDATE_COMPOSE_ROOT;
-  const envLegacyRole =
-    Boolean(envComposeRoot) && process.env.SYSTEM_UPDATE_ROLE === 'updater';
   const dataDir = resolve(
-    envLegacyRole && envComposeRoot
-      ? join(envComposeRoot, 'data')
-      : process.env.DATA_DIR || '/data',
+    composeRoot ? join(composeRoot, 'data') : process.env.DATA_DIR || '/data',
   );
   const updateRoot = resolve(
-    process.env.SYSTEM_UPDATE_ROOT || '/var/lib/rustdesk-console-updater',
+    readVar('SYSTEM_UPDATE_ROOT') ?? '/var/lib/rustdesk-console-updater',
   );
+  const installFile = readVar('SYSTEM_UPDATE_INSTALLATION');
+  const socketFile =
+    readVar('SYSTEM_UPDATE_SOCKET') ??
+    (composeRoot
+      ? join(composeRoot, 'updater-ipc', 'control.sock')
+      : '/run/rustdesk-console-updater/control.sock');
   const stateDir = resolve(
     options?.stateDir ??
-      process.env.SYSTEM_UPDATE_STATE_DIR ??
-      (envLegacyRole && envComposeRoot
-        ? process.env.SYSTEM_UPDATE_INSTALLATION
-          ? dirname(resolve(process.env.SYSTEM_UPDATE_INSTALLATION))
-          : join(envComposeRoot, 'updater-state')
+      readVar('SYSTEM_UPDATE_STATE_DIR') ??
+      (composeRoot
+        ? installFile
+          ? dirname(resolve(installFile))
+          : join(composeRoot, 'updater-state')
         : join(updateRoot, 'state')),
   );
   const ipcDir = resolve(
     options?.ipcDir ??
-      process.env.SYSTEM_UPDATE_IPC_DIR ??
-      (envLegacyRole && envComposeRoot
-        ? process.env.SYSTEM_UPDATE_SOCKET
-          ? dirname(resolve(process.env.SYSTEM_UPDATE_SOCKET))
-          : join(envComposeRoot, 'updater-ipc')
-        : '/run/rustdesk-console-updater'),
+      readVar('SYSTEM_UPDATE_IPC_DIR') ??
+      dirname(resolve(socketFile)),
   );
   const maintenanceFile = resolve(
     options?.maintenanceFile ??
-      process.env.SYSTEM_UPDATE_MAINTENANCE_FILE ??
-      (envLegacyRole && envComposeRoot
-        ? join(envComposeRoot, 'updater-maintenance', 'maintenance.json')
-        : join(updateRoot, 'maintenance.json')),
+      readVar('SYSTEM_UPDATE_MAINTENANCE_FILE') ??
+      (composeRoot
+        ? join(composeRoot, 'updater-maintenance', 'maintenance.json')
+        : '/var/lib/rustdesk-console-maintenance/maintenance.json'),
   );
   return {
     socketPath,
@@ -133,57 +136,31 @@ function resolveInitialPaths(
   };
 }
 
-async function resolveLegacyPathsAndBackend(params: {
+async function resolveUpdaterPathsAndBackend(params: {
   engine: DockerEngine;
   control: DockerContainer;
   selfEnv: Record<string, string>;
-  composeRoot: string;
+  composeRoot: string | undefined;
   options: DiscoverDockerOptions | undefined;
-  paths: ResolvedDockerPaths;
   discoveryBlockers: Blocker[];
 }): Promise<{ paths: ResolvedDockerPaths; backend: DockerContainer | null }> {
-  const {
-    engine,
-    control,
-    selfEnv,
-    composeRoot,
-    options,
-    paths,
-    discoveryBlockers,
-  } = params;
-  const installFile =
-    process.env.SYSTEM_UPDATE_INSTALLATION ??
-    selfEnv.SYSTEM_UPDATE_INSTALLATION;
-  const socketFile =
-    process.env.SYSTEM_UPDATE_SOCKET ??
-    selfEnv.SYSTEM_UPDATE_SOCKET ??
-    join(composeRoot, 'updater-ipc', 'control.sock');
-  const stateDir = resolve(
-    options?.stateDir ??
-      process.env.SYSTEM_UPDATE_STATE_DIR ??
-      selfEnv.SYSTEM_UPDATE_STATE_DIR ??
-      (installFile
-        ? dirname(resolve(installFile))
-        : join(composeRoot, 'updater-state')),
-  );
-  const ipcDir = resolve(
-    options?.ipcDir ??
-      process.env.SYSTEM_UPDATE_IPC_DIR ??
-      dirname(resolve(socketFile)),
-  );
-  const maintenanceFile = resolve(
-    options?.maintenanceFile ??
-      process.env.SYSTEM_UPDATE_MAINTENANCE_FILE ??
-      selfEnv.SYSTEM_UPDATE_MAINTENANCE_FILE ??
-      join(composeRoot, 'updater-maintenance', 'maintenance.json'),
-  );
+  const { engine, control, selfEnv, composeRoot, options, discoveryBlockers } =
+    params;
+  const basePaths = resolveDockerPaths({ options, selfEnv, composeRoot });
+
   let backend: DockerContainer | null = null;
   try {
-    backend = await findPairedBackendContainer(engine, control);
+    backend = await findPairedBackendContainer(
+      engine,
+      control,
+      process.env.SYSTEM_UPDATE_BACKEND_CONTAINER ??
+        selfEnv.SYSTEM_UPDATE_BACKEND_CONTAINER,
+    );
   } catch (error) {
     discoveryBlockers.push(safeError(error).blocker());
   }
-  let dataDir = join(composeRoot, 'data');
+
+  let dataDir = basePaths.dataDir;
   if (backend) {
     const backendDataDir = parseEnvList(backend.Config.Env).DATA_DIR || '/data';
     const mapped = resolveDataDirInControl(
@@ -198,21 +175,19 @@ async function resolveLegacyPathsAndBackend(params: {
       discoveryBlockers.push({
         code: 'DATA_DIR_EPHEMERAL',
         message:
-          'Mount a writable persistent volume or host directory at DATA_DIR accessible to the updater container before updating.',
+          'Mount the same writable persistent business data directory or volume on both rustdesk-console and updater (for example ./data:/data) before updating.',
       });
     }
   }
+
   return {
     backend,
     paths: {
-      ...paths,
+      ...basePaths,
       dataDir,
-      stateDir,
-      ipcDir,
-      maintenanceFile,
       stateIsolated:
-        !pathsOverlap(stateDir, dataDir) &&
-        !pathsOverlap(maintenanceFile, dataDir),
+        !pathsOverlap(basePaths.stateDir, dataDir) &&
+        !pathsOverlap(basePaths.maintenanceFile, dataDir),
     },
   };
 }
@@ -220,51 +195,75 @@ async function resolveLegacyPathsAndBackend(params: {
 function validateControlMounts(params: {
   control: DockerContainer;
   paths: ResolvedDockerPaths;
-  isLegacyUpdater: boolean;
+  isLegacyComposeRoot: boolean;
   discoveryBlockers: Blocker[];
 }): boolean {
-  const { control, paths, isLegacyUpdater, discoveryBlockers } = params;
+  const { control, paths, isLegacyComposeRoot, discoveryBlockers } = params;
   const mounts = control.Mounts ?? [];
   if (!findDockerSocketMount(mounts, paths.socketPath)) {
     discoveryBlockers.push({
       code: 'DOCKER_SOCKET_MOUNT_MISSING',
-      message: isLegacyUpdater
-        ? 'Mount the host Docker socket (e.g. /var/run/docker.sock:/var/run/docker.sock) on updater before updating.'
-        : 'Mount the host Docker socket (e.g. /var/run/docker.sock:/var/run/docker.sock) on rustdesk-console before updating.',
-    });
-  }
-  if (!isLegacyUpdater && !findCoveringMount(mounts, paths.dataDir)?.RW) {
-    discoveryBlockers.push({
-      code: 'DATA_DIR_EPHEMERAL',
       message:
-        'Mount a writable persistent volume or host directory at DATA_DIR before updating.',
+        'Mount the host Docker socket (e.g. /var/run/docker.sock:/var/run/docker.sock) on updater before updating.',
     });
   }
   const stateWritableMount = Boolean(
     findCoveringMount(mounts, paths.stateDir)?.RW &&
     findCoveringMount(mounts, paths.maintenanceFile)?.RW &&
-    (!isLegacyUpdater || findCoveringMount(mounts, paths.ipcDir)?.RW),
+    findCoveringMount(mounts, paths.ipcDir)?.RW,
   );
   if (!stateWritableMount) {
     discoveryBlockers.push({
       code: 'DEPLOYMENT_UPDATER_STATE_UNMOUNTED',
-      message: isLegacyUpdater
+      message: isLegacyComposeRoot
         ? 'Mount the Compose project directory read-write on updater so updater-state, updater-ipc, and updater-maintenance are persistent.'
-        : 'Mount a writable persistent volume at /var/lib/rustdesk-console-updater (e.g. updater-state:/var/lib/rustdesk-console-updater) before updating.',
+        : 'Mount writable persistent volumes for updater-state, updater-ipc, and updater-maintenance on updater before updating.',
     });
   }
   return stateWritableMount;
 }
 
-function validateContainerStatesAndImages(params: {
+function validateContainerContracts(params: {
   control: DockerContainer;
   backend: DockerContainer | null;
   web: DockerContainer | null;
-  isLegacyUpdater: boolean;
   discoveryBlockers: Blocker[];
 }): void {
-  const { control, backend, web, isLegacyUpdater, discoveryBlockers } = params;
-  if (isLegacyUpdater && backend && !backend.State.Running) {
+  const { control, backend, web, discoveryBlockers } = params;
+  const managed: readonly [DockerContainer | null, Component, string][] = [
+    [control, 'backend', 'updater'],
+    [backend, 'backend', 'backend'],
+    [web, 'web', 'web'],
+  ];
+  for (const [container, role, label] of managed) {
+    if (!container) continue;
+    const orchestrator = detectUnsupportedOrchestrator(container);
+    if (orchestrator) {
+      discoveryBlockers.push({
+        code: 'DEPLOYMENT_ORCHESTRATOR_UNSUPPORTED',
+        message: `Automatic updates are not supported for ${orchestrator}-managed containers; update through your orchestrator instead.`,
+      });
+    }
+    if (container.HostConfig?.AutoRemove === true) {
+      discoveryBlockers.push({
+        code: 'DEPLOYMENT_AUTOREMOVE_UNSUPPORTED',
+        message: `The ${label} container has AutoRemove (--rm) enabled and cannot be stopped or rolled back safely. Recreate it without --rm before updating.`,
+      });
+    }
+    if (hasDynamicPublishedPorts(container)) {
+      discoveryBlockers.push({
+        code: 'DEPLOYMENT_DYNAMIC_PORTS_UNSUPPORTED',
+        message: `The ${label} container uses dynamically allocated host ports. Switch to fixed host port bindings before using automatic updates.`,
+      });
+    }
+    if (!parseOfficialImage(container.Config.Image ?? '', role)) {
+      discoveryBlockers.push({
+        code: 'UNTRUSTED_SOURCE',
+        message: `The ${label} container does not use an official Docker Hub, GHCR, or ACR image.`,
+      });
+    }
+  }
+  if (backend && !backend.State.Running) {
     discoveryBlockers.push({
       code: 'DEPLOYMENT_CONTAINER_STOPPED',
       message: 'Start the rustdesk-console container before updating.',
@@ -276,35 +275,12 @@ function validateContainerStatesAndImages(params: {
       message: 'Start the rustdesk-console-web container before updating.',
     });
   }
-  const imageChecks: readonly [
-    boolean,
-    DockerContainer | null,
-    Component,
-    string,
-  ][] = [
-    [isLegacyUpdater, control, 'backend', 'updater'],
-    [Boolean(backend), backend, 'backend', 'backend'],
-    [Boolean(web), web, 'web', 'web'],
-  ];
-  for (const [enabled, container, role, label] of imageChecks) {
-    if (
-      enabled &&
-      container &&
-      !parseOfficialImage(container.Config.Image ?? '', role)
-    ) {
-      discoveryBlockers.push({
-        code: 'UNTRUSTED_SOURCE',
-        message: `The ${label} container does not use an official Docker Hub, GHCR, or ACR image.`,
-      });
-    }
-  }
 }
 
 async function probeDiscoveredVersions(params: {
   control: DockerContainer;
   backend: DockerContainer | null;
   web: DockerContainer | null;
-  isLegacyUpdater: boolean;
   healthReader: HealthReader;
   discoveryBlockers: Blocker[];
 }): Promise<{
@@ -315,26 +291,14 @@ async function probeDiscoveredVersions(params: {
   webCommit: string;
   webHealthUrl: string;
 }> {
-  const {
-    control,
-    backend,
-    web,
-    isLegacyUpdater,
-    healthReader,
-    discoveryBlockers,
-  } = params;
+  const { control, backend, web, healthReader, discoveryBlockers } = params;
   let backendVersion = '0.0.0';
   let backendCommit = '0'.repeat(40);
-  let backendHealthUrl = 'http://127.0.0.1:3000/api/system-update/health';
+  let backendHealthUrl =
+    'http://rustdesk-console:3000/api/system-update/health';
   let backendHealthFailed = false;
 
-  if (!isLegacyUpdater && backend) {
-    const backendBuild = readBuildInfo();
-    backendVersion = backendBuild.version;
-    backendCommit = backendBuild.sourceCommit;
-    const backendPort = inferContainerPort(backend, 3000);
-    backendHealthUrl = `http://127.0.0.1:${backendPort}/api/system-update/health`;
-  } else if (backend?.State.Running) {
+  if (backend?.State.Running) {
     try {
       backendHealthUrl = `${resolvePeerHttpOrigin(control, backend, 3000)}/api/system-update/health`;
       const backendHealth = await healthReader(backendHealthUrl);
@@ -369,7 +333,8 @@ async function probeDiscoveredVersions(params: {
     /^[a-f0-9]{40}$/.test(c);
 
   if (
-    (!isLegacyUpdater || (backend?.State.Running && !backendHealthFailed)) &&
+    backend?.State.Running &&
+    !backendHealthFailed &&
     !validRelease(backendVersion, backendCommit)
   ) {
     discoveryBlockers.push({
@@ -389,30 +354,28 @@ async function probeDiscoveredVersions(params: {
     });
   }
 
-  if (isLegacyUpdater) {
-    const updaterBuild = readBuildInfo();
-    if (
-      !updaterBuild.ready ||
-      !validRelease(updaterBuild.version, updaterBuild.sourceCommit)
-    ) {
-      discoveryBlockers.push({
-        code: 'INSTALLATION_VERSION_UNSUPPORTED',
-        message:
-          'Automatic updates require an official stable updater release (not nightly or dev).',
-      });
-    } else if (
-      backend?.State.Running &&
-      !backendHealthFailed &&
-      validRelease(backendVersion, backendCommit) &&
-      (updaterBuild.version !== backendVersion ||
-        updaterBuild.sourceCommit !== backendCommit)
-    ) {
-      discoveryBlockers.push({
-        code: 'INSTALLATION_DRIFT',
-        message:
-          'The updater container release differs from the running rustdesk-console backend. Align both containers to the same release before updating.',
-      });
-    }
+  const updaterBuild = readBuildInfo();
+  if (
+    !updaterBuild.ready ||
+    !validRelease(updaterBuild.version, updaterBuild.sourceCommit)
+  ) {
+    discoveryBlockers.push({
+      code: 'INSTALLATION_VERSION_UNSUPPORTED',
+      message:
+        'Automatic updates require an official stable updater release (not nightly or dev).',
+    });
+  } else if (
+    backend?.State.Running &&
+    !backendHealthFailed &&
+    validRelease(backendVersion, backendCommit) &&
+    (updaterBuild.version !== backendVersion ||
+      updaterBuild.sourceCommit !== backendCommit)
+  ) {
+    discoveryBlockers.push({
+      code: 'INSTALLATION_DRIFT',
+      message:
+        'The updater container release differs from the running rustdesk-console backend. Align both containers to the same release before updating.',
+    });
   }
 
   return {
@@ -425,11 +388,23 @@ async function probeDiscoveredVersions(params: {
   };
 }
 
-async function buildLegacyDockerFields(params: {
+function persistedRoleState(
+  docker: Installation['docker'] | undefined,
+  role: 'backend' | 'web' | 'updater',
+) {
+  return {
+    id: docker?.[`${role}Id`],
+    image: docker?.[`${role}Image`],
+    imageId: docker?.[`${role}ImageId`],
+    usesLatest: docker?.[`${role}UsesLatest`],
+  };
+}
+
+async function buildUpdaterDockerFields(params: {
   control: DockerContainer;
   backend: DockerContainer | null;
   web: DockerContainer | null;
-  composeRoot: string;
+  composeRoot: string | undefined;
   persisted: PersistedDockerInstallation | null;
 }): Promise<Partial<NonNullable<Installation['docker']>>> {
   const { control, backend, web, composeRoot, persisted } = params;
@@ -447,27 +422,30 @@ async function buildLegacyDockerFields(params: {
             control.Config.Labels?.['com.docker.compose.service'] || 'updater',
         }
       : undefined;
-  const requiredServices = composeServices
-    ? [composeServices.backend, composeServices.web, composeServices.updater]
-    : ['rustdesk-console', 'rustdesk-console-web', 'updater'];
-  const overrideFile = await detectLegacyOverrideFile(
-    control,
-    composeRoot,
-    requiredServices,
-    persisted?.docker?.overrideFile ?? persisted?.compose?.overrideFile,
-  );
+  let overrideFile: string | undefined;
+  if (composeRoot) {
+    const requiredServices = composeServices
+      ? [composeServices.backend, composeServices.web, composeServices.updater]
+      : ['rustdesk-console', 'rustdesk-console-web', 'updater'];
+    overrideFile = await detectLegacyOverrideFile(
+      control,
+      composeRoot,
+      requiredServices,
+      persisted?.docker?.overrideFile ?? persisted?.compose?.overrideFile,
+    );
+  }
   return {
     updaterId: control.Id,
     updaterName: stripLeadingSlash(control.Name),
     updaterImage,
     updaterImageId: control.Image,
-    updaterUsesLatest: tracksContainerLatestTag(control, {
-      id: persisted?.docker?.updaterId,
-      image: persisted?.docker?.updaterImage,
-      imageId: persisted?.docker?.updaterImageId,
-      usesLatest: persisted?.docker?.updaterUsesLatest,
-    }),
+    updaterUsesLatest: tracksContainerLatestTag(
+      control,
+      'backend',
+      persistedRoleState(persisted?.docker, 'updater'),
+    ),
     updaterNetworks: structuredClone(control.NetworkSettings?.Networks ?? {}),
+    ...(composeRoot ? { legacyComposeRoot: true } : {}),
     ...(overrideFile ? { overrideFile } : {}),
     ...(composeServices ? { composeServices } : {}),
   };
@@ -491,7 +469,7 @@ function buildFallbackContext(
       ipcDir: paths.ipcDir,
       maintenanceFile: paths.maintenanceFile,
       dataDir: paths.dataDir,
-      backendHealthUrl: 'http://127.0.0.1:3000/api/system-update/health',
+      backendHealthUrl: 'http://rustdesk-console:3000/api/system-update/health',
       webHealthUrl: 'http://rustdesk-console-web/system-update-health.json',
       current: {
         backend: syntheticComponent(
@@ -514,6 +492,9 @@ function buildFallbackContext(
         webId: '',
         webName: 'rustdesk-console-web',
         webImage: '',
+        updaterId: '',
+        updaterName: 'updater',
+        updaterImage: '',
       },
     },
   };
@@ -526,9 +507,9 @@ function assembleDiscoveredInstallation(params: {
   backend: DockerContainer | null;
   web: DockerContainer | null;
   health: Awaited<ReturnType<typeof probeDiscoveredVersions>>;
-  database: Installation['database'];
+  database: DatabaseConfig;
   persisted: PersistedDockerInstallation | null;
-  legacyDockerFields: Partial<NonNullable<Installation['docker']>>;
+  updaterDockerFields: Partial<NonNullable<Installation['docker']>>;
 }): Installation {
   const {
     installationId,
@@ -539,7 +520,7 @@ function assembleDiscoveredInstallation(params: {
     health,
     database,
     persisted,
-    legacyDockerFields,
+    updaterDockerFields,
   } = params;
   const buildCurrent = (
     component: Component,
@@ -584,12 +565,11 @@ function assembleDiscoveredInstallation(params: {
         : 'rustdesk-console',
       backendImage,
       backendImageId: backend?.Image ?? '',
-      backendUsesLatest: tracksContainerLatestTag(backend, {
-        id: persisted?.docker?.backendId,
-        image: persisted?.docker?.backendImage,
-        imageId: persisted?.docker?.backendImageId,
-        usesLatest: persisted?.docker?.backendUsesLatest,
-      }),
+      backendUsesLatest: tracksContainerLatestTag(
+        backend,
+        'backend',
+        persistedRoleState(persisted?.docker, 'backend'),
+      ),
       backendNetworks: structuredClone(
         backend?.NetworkSettings?.Networks ?? {},
       ),
@@ -597,14 +577,13 @@ function assembleDiscoveredInstallation(params: {
       webName: web ? stripLeadingSlash(web.Name) : 'rustdesk-console-web',
       webImage,
       webImageId: web?.Image ?? '',
-      webUsesLatest: tracksContainerLatestTag(web, {
-        id: persisted?.docker?.webId,
-        image: persisted?.docker?.webImage,
-        imageId: persisted?.docker?.webImageId,
-        usesLatest: persisted?.docker?.webUsesLatest,
-      }),
+      webUsesLatest: tracksContainerLatestTag(
+        web,
+        'web',
+        persistedRoleState(persisted?.docker, 'web'),
+      ),
       webNetworks: structuredClone(web?.NetworkSettings?.Networks ?? {}),
-      ...legacyDockerFields,
+      ...updaterDockerFields,
     },
   };
 }
@@ -630,15 +609,20 @@ function resolveDaemonPlatform(
 }
 
 /**
- * Inspect live Docker containers via `/var/run/docker.sock` without requiring
- * `CONSOLE_INSTALL_DIR`, `docker-compose.override.yml`, or static file hashes.
- * Also supports legacy 3-container Compose layouts where the dedicated `updater`
- * container hosts the control daemon.
+ * Inspect live Docker containers from the dedicated `updater` container via
+ * `/var/run/docker.sock`. Supports both the zero-config `updater` Compose
+ * profile (named volumes, no CONSOLE_INSTALL_DIR/override) and legacy 1.12
+ * Compose layouts that set `SYSTEM_UPDATE_COMPOSE_ROOT`.
  */
 export async function discoverDockerInstallation(
   options?: DiscoverDockerOptions,
 ): Promise<DiscoveredDockerContext> {
-  let paths = resolveInitialPaths(options);
+  const initialComposeRoot =
+    options?.composeRoot ?? process.env.SYSTEM_UPDATE_COMPOSE_ROOT;
+  let paths = resolveDockerPaths({
+    options,
+    composeRoot: initialComposeRoot ? resolve(initialComposeRoot) : undefined,
+  });
   const engine = new DockerEngine(paths.socketPath);
   const discoveryBlockers: Blocker[] = [];
   const fallbackPlatform: Platform = {
@@ -669,58 +653,86 @@ export async function discoverDockerInstallation(
   );
 
   const selfEnv = parseEnvList(self.Config.Env);
+  const isDedicatedUpdater = Boolean(
+    process.env.SYSTEM_UPDATE_ROLE === 'updater' ||
+    selfEnv.SYSTEM_UPDATE_ROLE === 'updater' ||
+    self.Config.Labels?.['com.docker.compose.service'] === 'updater',
+  );
+  if (!isDedicatedUpdater) {
+    const id = await resolveFallbackInstallationId(
+      paths.stateDir,
+      paths.stateIsolated,
+    );
+    return buildFallbackContext(
+      new UpdateError(
+        'DOCKER_LAYOUT_UNSUPPORTED',
+        'Automatic Docker updates require the dedicated updater container (enable COMPOSE_PROFILES=updater).',
+      ),
+      id,
+      platform,
+      paths,
+    );
+  }
+
   const composeRootRaw =
     options?.composeRoot ??
     process.env.SYSTEM_UPDATE_COMPOSE_ROOT ??
     selfEnv.SYSTEM_UPDATE_COMPOSE_ROOT;
-  const isLegacyUpdater = Boolean(
-    composeRootRaw &&
-    (process.env.SYSTEM_UPDATE_ROLE === 'updater' ||
-      selfEnv.SYSTEM_UPDATE_ROLE === 'updater' ||
-      self.Config.Labels?.['com.docker.compose.service'] === 'updater'),
-  );
-  const composeRoot = isLegacyUpdater ? resolve(composeRootRaw) : undefined;
+  const composeRoot = composeRootRaw ? resolve(composeRootRaw) : undefined;
   const control = self;
-  let backend: DockerContainer | null = isLegacyUpdater ? null : self;
 
-  if (isLegacyUpdater && composeRoot) {
-    const legacy = await resolveLegacyPathsAndBackend({
-      engine,
-      control,
-      selfEnv,
-      composeRoot,
-      options,
-      paths,
-      discoveryBlockers,
-    });
-    paths = legacy.paths;
-    backend = legacy.backend;
-  }
+  const resolved = await resolveUpdaterPathsAndBackend({
+    engine,
+    control,
+    selfEnv,
+    composeRoot,
+    options,
+    discoveryBlockers,
+  });
+  paths = resolved.paths;
+  const backend = resolved.backend;
 
   const stateWritableMount = validateControlMounts({
     control,
     paths,
-    isLegacyUpdater,
+    isLegacyComposeRoot: Boolean(composeRoot),
     discoveryBlockers,
   });
   const canPersistState = paths.stateIsolated && stateWritableMount;
-  const installationId = canPersistState
-    ? await ensureInstallationId(paths.stateDir)
-    : await resolveFallbackInstallationId(paths.stateDir, paths.stateIsolated);
+  let installationId: string;
+  try {
+    installationId = canPersistState
+      ? await ensureInstallationId(paths.stateDir)
+      : await resolveFallbackInstallationId(
+          paths.stateDir,
+          paths.stateIsolated,
+        );
+  } catch (error) {
+    discoveryBlockers.push(safeError(error).blocker());
+    installationId = await resolveFallbackInstallationId(
+      paths.stateDir,
+      paths.stateIsolated,
+    );
+  }
 
   let web: DockerContainer | null = null;
   if (backend) {
     try {
-      web = await findPairedWebContainer(engine, backend);
+      web = await findPairedWebContainer(
+        engine,
+        backend,
+        process.env.SYSTEM_UPDATE_WEB_CONTAINER ??
+          selfEnv.SYSTEM_UPDATE_WEB_CONTAINER,
+      );
     } catch (error) {
       discoveryBlockers.push(safeError(error).blocker());
     }
   }
-  validateContainerStatesAndImages({
+
+  validateContainerContracts({
     control,
     backend,
     web,
-    isLegacyUpdater,
     discoveryBlockers,
   });
 
@@ -728,33 +740,38 @@ export async function discoverDockerInstallation(
     control,
     backend,
     web,
-    isLegacyUpdater,
     healthReader: options?.healthReader ?? readHealth,
     discoveryBlockers,
   });
-  const database = await resolveDatabaseConfig({
-    env: backend ? parseEnvList(backend.Config.Env) : {},
-    isLegacyUpdater,
-    stateDir: paths.stateDir,
-    dataDir: paths.dataDir,
-    canPersistState,
-    discoveryBlockers,
-  });
+
+  let database: DatabaseConfig = {
+    kind: 'sqlite',
+    path: join(paths.dataDir, 'rustdesk-console.db'),
+  };
+  try {
+    database = await resolveDatabaseConfig({
+      env: backend ? parseEnvList(backend.Config.Env) : {},
+      stateDir: paths.stateDir,
+      dataDir: paths.dataDir,
+      canPersistState,
+      discoveryBlockers,
+    });
+  } catch (error) {
+    discoveryBlockers.push(safeError(error).blocker());
+  }
+
   const persisted = paths.stateIsolated
     ? await readJson<PersistedDockerInstallation>(
         join(paths.stateDir, 'installation.json'),
       ).catch(() => null)
     : null;
-  const legacyDockerFields =
-    isLegacyUpdater && composeRoot
-      ? await buildLegacyDockerFields({
-          control,
-          backend,
-          web,
-          composeRoot,
-          persisted,
-        })
-      : {};
+  const updaterDockerFields = await buildUpdaterDockerFields({
+    control,
+    backend,
+    web,
+    composeRoot,
+    persisted,
+  });
   const installation = assembleDiscoveredInstallation({
     installationId,
     platform,
@@ -764,7 +781,7 @@ export async function discoverDockerInstallation(
     health,
     database,
     persisted,
-    legacyDockerFields,
+    updaterDockerFields,
   });
   await validateDeploymentDefinitionSync({
     engine,

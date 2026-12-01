@@ -1,5 +1,5 @@
 import { promises as fs } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import {
   assertProtectedStateDir,
   loadInstallation,
@@ -122,14 +122,96 @@ async function serveControlLoop(params: {
   process.once('SIGINT', shutdown);
 }
 
+async function prepareDockerDaemonDirectories(params: {
+  stateDir: string;
+  maintenanceFile: string;
+  socketPath: string;
+  gid: number;
+}): Promise<void> {
+  const { stateDir, maintenanceFile, socketPath, gid } = params;
+  const isRootLinux =
+    process.platform === 'linux' &&
+    typeof process.getuid === 'function' &&
+    process.getuid() === 0;
+
+  await fs.mkdir(stateDir, { recursive: true, mode: 0o700 });
+  if (isRootLinux) {
+    const stat = await fs.lstat(stateDir);
+    if (stat.isDirectory() && !stat.isSymbolicLink()) {
+      await fs.chown(stateDir, 0, 0);
+      await fs.chmod(stateDir, 0o700);
+    }
+  }
+
+  const maintenanceDir = dirname(resolve(maintenanceFile));
+  const isDedicatedMaintDir =
+    maintenanceDir === '/var/lib/rustdesk-console-maintenance' ||
+    basename(maintenanceDir) === 'updater-maintenance';
+  let maintExisted = false;
+  try {
+    await fs.lstat(maintenanceDir);
+    maintExisted = true;
+  } catch {
+    maintExisted = false;
+  }
+  await fs.mkdir(maintenanceDir, { recursive: true, mode: 0o755 });
+  if (isRootLinux && (!maintExisted || isDedicatedMaintDir)) {
+    const stat = await fs.lstat(maintenanceDir);
+    if (stat.isDirectory() && !stat.isSymbolicLink()) {
+      await fs.chown(maintenanceDir, 0, 0);
+      await fs.chmod(maintenanceDir, 0o755);
+    }
+  }
+
+  if (!socketPath.startsWith('\\\\.\\pipe\\')) {
+    const ipcDir = dirname(resolve(socketPath));
+    const isDedicatedIpcDir =
+      ipcDir === '/run/rustdesk-console-updater' ||
+      basename(ipcDir) === 'updater-ipc';
+    let ipcExisted = false;
+    try {
+      await fs.lstat(ipcDir);
+      ipcExisted = true;
+    } catch {
+      ipcExisted = false;
+    }
+    await fs.mkdir(ipcDir, { recursive: true, mode: 0o750 });
+    if (
+      isRootLinux &&
+      (!ipcExisted || isDedicatedIpcDir) &&
+      Number.isSafeInteger(gid) &&
+      gid > 0
+    ) {
+      const stat = await fs.lstat(ipcDir);
+      if (stat.isDirectory() && !stat.isSymbolicLink()) {
+        await fs.chown(ipcDir, 0, gid);
+        await fs.chmod(ipcDir, 0o750);
+      }
+    }
+  }
+}
+
 async function runDockerDaemon(): Promise<void> {
+  if (!process.env.SYSTEM_UPDATE_SOCKET_GID?.trim()) {
+    process.env.SYSTEM_UPDATE_SOCKET_GID = '1000';
+  }
+  const socketGid = Number(process.env.SYSTEM_UPDATE_SOCKET_GID);
   const initial = await discoverDockerInstallation();
   const initialStateDir = resolve(initial.installation.stateDir);
+  const socketPath =
+    process.env.SYSTEM_UPDATE_SOCKET ??
+    join(initial.installation.ipcDir, 'control.sock');
   assert(
     !pathsOverlap(initialStateDir, initial.installation.dataDir),
     'STATE_NOT_ISOLATED',
     'Updater state directory must be outside the business data directory.',
   );
+  await prepareDockerDaemonDirectories({
+    stateDir: initialStateDir,
+    maintenanceFile: initial.installation.maintenanceFile,
+    socketPath,
+    gid: socketGid,
+  });
   await assertProtectedStateDir(initialStateDir);
   const store = new UpdateStore(initialStateDir);
   await store.initialize();
@@ -151,6 +233,7 @@ async function runDockerDaemon(): Promise<void> {
       activeInstallationId = fresh.installation.installationId;
       return createPlanner(fresh.installation, store, fresh.discoveryBlockers);
     },
+    (record) => new DockerDeployment(record.originalInstallation),
   );
   const engine = new DockerEngine(
     process.env.DOCKER_SOCKET ??
@@ -160,9 +243,7 @@ async function runDockerDaemon(): Promise<void> {
   const cleanedDockerJobs = new Set<string>();
   await serveControlLoop({
     control,
-    socketPath:
-      process.env.SYSTEM_UPDATE_SOCKET ??
-      join(initial.installation.ipcDir, 'control.sock'),
+    socketPath,
     releaseLock,
     afterReconcile: () =>
       cleanupFinishedDockerWorkers(
