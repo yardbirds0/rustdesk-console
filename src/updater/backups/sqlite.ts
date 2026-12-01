@@ -1,5 +1,6 @@
 import { promises as fs } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
+import sqlite3 from 'sqlite3';
 import type {
   BackupAdapter,
   BackupContext,
@@ -8,12 +9,12 @@ import type {
 } from '../contracts';
 import { assert, safeError, UpdateError } from '../errors';
 import { syncDirectory } from '../io';
-import { runBackupCommand, type BackupCommandRunner } from './process';
 import {
   assertContext,
   beginSnapshot,
   checkSpace,
   completeSnapshot,
+  contextExcluded,
   copyFiles,
   durableCopy,
   noLinks,
@@ -24,8 +25,101 @@ import {
   scanFiles,
 } from './storage';
 
+interface NativeBackupHandle {
+  failed?: boolean;
+  step(
+    pages: number,
+    callback: (error: Error | null, completed?: boolean) => void,
+  ): void;
+  finish(callback: (error?: Error | null) => void): void;
+}
+type NativeBackupDatabase = sqlite3.Database & {
+  backup(
+    file: string,
+    callback: (error: Error | null) => void,
+  ): NativeBackupHandle;
+};
+
+export interface SqliteDriver {
+  version(): Promise<string>;
+  integrityCheck(file: string): Promise<string>;
+  backup(sourceFile: string, destinationFile: string): Promise<void>;
+}
+
+function openReadonly(file: string): Promise<NativeBackupDatabase> {
+  return new Promise((resolveOpen, rejectOpen) => {
+    const db = new sqlite3.Database(file, sqlite3.OPEN_READONLY, (error) => {
+      if (error) {
+        rejectOpen(error);
+        return;
+      }
+      db.configure('busyTimeout', 5000);
+      resolveOpen(db as NativeBackupDatabase);
+    });
+  });
+}
+
+function closeDatabase(db: sqlite3.Database): Promise<void> {
+  return new Promise((resolveClose, rejectClose) => {
+    db.close((error) => (error ? rejectClose(error) : resolveClose()));
+  });
+}
+
+export const nativeSqliteDriver: SqliteDriver = {
+  version(): Promise<string> {
+    return Promise.resolve(sqlite3.VERSION);
+  },
+  async integrityCheck(file: string): Promise<string> {
+    const db = await openReadonly(file);
+    try {
+      return await new Promise<string>((resolveCheck, rejectCheck) => {
+        db.all<{ integrity_check: string }>(
+          'PRAGMA integrity_check;',
+          (error, rows) => {
+            if (error) rejectCheck(error);
+            else
+              resolveCheck(rows.map((row) => row.integrity_check).join('\n'));
+          },
+        );
+      });
+    } finally {
+      await closeDatabase(db);
+    }
+  },
+  async backup(sourceFile: string, destinationFile: string): Promise<void> {
+    const db = await openReadonly(sourceFile);
+    try {
+      await new Promise<void>((resolveBackup, rejectBackup) => {
+        const handle = db.backup(destinationFile, (initError) => {
+          if (initError) {
+            rejectBackup(initError);
+            return;
+          }
+          handle.step(-1, (stepError, completed) => {
+            const failed = Boolean(handle.failed);
+            handle.finish((finishError) => {
+              if (stepError) rejectBackup(stepError);
+              else if (finishError) rejectBackup(finishError);
+              else if (failed || completed !== true)
+                rejectBackup(
+                  new UpdateError(
+                    'SQLITE_BACKUP_INCOMPLETE',
+                    'The SQLite native backup did not complete all database pages.',
+                  ),
+                );
+              else resolveBackup();
+            });
+          });
+        });
+      });
+    } finally {
+      await closeDatabase(db);
+    }
+  },
+};
+
 export class SqliteBackupAdapter implements BackupAdapter {
-  constructor(private readonly run: BackupCommandRunner = runBackupCommand) {}
+  constructor(private readonly driver: SqliteDriver = nativeSqliteDriver) {}
 
   private database(context: BackupContext): string {
     assert(
@@ -43,14 +137,13 @@ export class SqliteBackupAdapter implements BackupAdapter {
   }
   private excluded(context: BackupContext): Set<string> {
     const path = this.database(context);
-    return new Set([path, `${path}-wal`, `${path}-shm`, `${path}-journal`]);
+    return contextExcluded(
+      context,
+      new Set([path, `${path}-wal`, `${path}-shm`, `${path}-journal`]),
+    );
   }
   private async integrity(path: string): Promise<void> {
-    const result = await this.run({
-      executable: 'sqlite3',
-      args: ['-batch', '-bail', '-readonly', path],
-      input: '.timeout 5000\nPRAGMA integrity_check;\n',
-    });
+    const result = await this.driver.integrityCheck(path);
     assert(
       result.trim() === 'ok',
       'SQLITE_INTEGRITY_FAILED',
@@ -68,10 +161,7 @@ export class SqliteBackupAdapter implements BackupAdapter {
         'BACKUP_UNSAFE_FILE',
         'The SQLite database is not a regular private file.',
       );
-      const version = await this.run({
-        executable: 'sqlite3',
-        args: ['-version'],
-      });
+      const version = await this.driver.version();
       assert(
         /^3\.(?:[3-9][0-9]|[1-9][0-9]{2,})\./.test(version),
         'SQLITE_CLIENT_UNSUPPORTED',
@@ -97,15 +187,14 @@ export class SqliteBackupAdapter implements BackupAdapter {
     const path = this.database(context);
     const info = await fs.stat(path);
     const staging = await beginSnapshot(context);
-    // 固定 cwd 和固定 .backup 文件名，避免 shell 或 SQLite dot-command 路径插值。
-    await this.run({
-      executable: 'sqlite3',
-      args: ['-batch', '-bail', '-readonly', path],
-      cwd: staging,
-      input: '.timeout 5000\n.backup database.sqlite\n',
-      timeoutMs: 30 * 60_000,
-    });
     const backup = join(staging, 'database.sqlite');
+    await this.driver.backup(path, backup);
+    const backupInfo = await fs.stat(backup);
+    assert(
+      info.size === 0 || backupInfo.size >= 4096,
+      'SQLITE_INTEGRITY_FAILED',
+      'The SQLite backup produced an incomplete database file.',
+    );
     await fs.chmod(backup, 0o600);
     const handle = await fs.open(backup, 'r+');
     try {
@@ -114,12 +203,12 @@ export class SqliteBackupAdapter implements BackupAdapter {
       await handle.close();
     }
     await this.integrity(backup);
-    const files = await scanFiles(context.dataDir, this.excluded(context));
+    const excluded = this.excluded(context);
+    const files = await scanFiles(context.dataDir, excluded);
     await copyFiles(context.dataDir, join(staging, 'files'), files);
     assert(
-      JSON.stringify(
-        await scanFiles(context.dataDir, this.excluded(context)),
-      ) === JSON.stringify(files),
+      JSON.stringify(await scanFiles(context.dataDir, excluded)) ===
+        JSON.stringify(files),
       'BACKUP_CONCURRENT_WRITE',
       'Business files changed while the application was stopped.',
     );
@@ -160,14 +249,40 @@ export class SqliteBackupAdapter implements BackupAdapter {
       'BACKUP_MANIFEST_INVALID',
       'The SQLite snapshot ownership metadata is invalid.',
     );
-    await checkSpace(context, manifest.databaseSize, this.excluded(context));
+    const excluded = this.excluded(context);
+    let liveDatabaseBytes = 0;
+    for (const source of [
+      path,
+      `${path}-wal`,
+      `${path}-shm`,
+      `${path}-journal`,
+    ]) {
+      try {
+        liveDatabaseBytes += (await fs.lstat(source)).size;
+      } catch {
+        /* Sidecar or database file may not exist on rollback. */
+      }
+    }
+    const snapshotFileBytes = manifest.files.reduce(
+      (sum, entry) => sum + (entry.kind === 'file' ? entry.size : 0),
+      0,
+    );
+    await checkSpace(context, liveDatabaseBytes, excluded, 1, {
+      files: snapshotFileBytes,
+      database: manifest.databaseSize,
+    });
     const quarantine = await fs.mkdtemp(
       join(context.backupDir, 'displaced-sqlite-'),
     );
     // 隔离新主库和所有 sidecar；否则旧快照可能被新 WAL 覆盖。
-    for (const source of this.excluded(context))
+    for (const source of [
+      path,
+      `${path}-wal`,
+      `${path}-shm`,
+      `${path}-journal`,
+    ])
       await quarantineFile(source, quarantine);
-    await restoreFiles(context, snapshot, manifest, this.excluded(context));
+    await restoreFiles(context, snapshot, manifest, excluded);
     await durableCopy(join(snapshot.path, manifest.databaseFile), path);
     if (process.platform !== 'win32') await fs.chown(path, uid, gid);
     await fs.chmod(path, mode);

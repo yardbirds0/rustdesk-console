@@ -91,6 +91,12 @@ export function assertArtifact(
       'UNTRUSTED_SOURCE',
       'Only digest-pinned official images are accepted.',
     );
+    assert(
+      artifact.acrSha256 === undefined ||
+        /^[a-f0-9]{64}$/.test(artifact.acrSha256),
+      'INVALID_ARTIFACT',
+      'The ACR mirror image digest metadata is invalid.',
+    );
   } else {
     assert(
       artifact.kind === 'archive' &&

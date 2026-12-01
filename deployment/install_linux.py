@@ -6,7 +6,10 @@ import json
 import os
 import pathlib
 import platform
-import pwd
+try:
+    import pwd
+except ImportError:
+    pwd = None
 import re
 import secrets
 import shutil
@@ -354,11 +357,12 @@ def main():
     port = int(values.get('PORT', '3000'))
     if not 1024 <= port <= 65535 or port == 21114:
         raise ValueError('Backend PORT must be an unprivileged port other than 21114')
-    for executable in ['systemctl', 'sqlite3', 'useradd']:
+    for executable in ['systemctl', 'useradd']:
         if not shutil.which(executable):
             raise ValueError('Required installation tool is missing: ' + executable)
-    if not any(shutil.which(item) for item in ['mysql', 'mariadb']) or not any(shutil.which(item) for item in ['mysqldump', 'mariadb-dump']):
-        raise ValueError('The standard installation requires MySQL backup and restore clients')
+    if values['DB_TYPE'] != 'sqlite':
+        if not any(shutil.which(item) for item in ['mysql', 'mariadb']) or not any(shutil.which(item) for item in ['mysqldump', 'mariadb-dump']):
+            raise ValueError('MySQL/MariaDB installations require MySQL/MariaDB backup and restore clients')
     with tempfile.TemporaryDirectory(prefix='rustdesk-console-install-', dir='/var/tmp') as temporary:
         directory = pathlib.Path(temporary)
         current = {component: load_release(component, getattr(options, component + '_tag'), target, directory) for component in ['backend', 'web']}

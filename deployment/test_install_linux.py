@@ -130,6 +130,26 @@ class InstallationSafetyTests(unittest.TestCase):
                 installer.database_environment(values)
         self.assertEqual(installer.database_environment({}), {'DB_TYPE': 'sqlite'})
 
+    def test_sqlite_install_does_not_require_sqlite3_or_mysql_clients(self):
+        real_tempdir = tempfile.TemporaryDirectory
+        with patch.object(installer, 'os', wraps=installer.os) as mock_os, \
+                patch.object(installer.platform, 'system', return_value='Linux'), \
+                patch.object(installer.platform, 'machine', return_value='x86_64'), \
+                patch.object(installer.pathlib.Path, 'is_dir', return_value=True), \
+                patch.object(installer.pathlib.Path, 'exists', return_value=False), \
+                patch.object(installer.pathlib.Path, 'is_symlink', return_value=False), \
+                patch.object(installer.shutil, 'which', side_effect=lambda cmd: f'/usr/bin/{cmd}' if cmd in {'systemctl', 'useradd'} else None), \
+                patch.object(installer.tempfile, 'TemporaryDirectory', side_effect=lambda **_kw: real_tempdir()), \
+                patch.object(installer, 'load_release', side_effect=RuntimeError('reached-release-fetch')):
+            mock_os.geteuid = lambda: 0
+            mock_os.confstr = lambda _name: 'glibc 2.39'
+            with patch('sys.argv', ['install_linux.py']), self.assertRaisesRegex(RuntimeError, 'reached-release-fetch'):
+                installer.main()
+            cfg = self.directory / 'mysql.env'
+            cfg.write_text('DB_TYPE=mysql\nSYSTEM_UPDATE_MYSQL_EXCLUSIVE_SCHEMA=true\n', encoding='utf8')
+            with patch('sys.argv', ['install_linux.py', '--config', str(cfg)]), self.assertRaisesRegex(ValueError, 'MySQL/MariaDB'):
+                installer.main()
+
     def test_configuration_fingerprint_includes_mysql_password_and_rejects_missing_files(self):
         for name in ['backend.env', 'web.env', 'updater.env']:
             installer.write_environment(self.directory / name, {'KEY': 'value'})

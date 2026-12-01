@@ -21,23 +21,32 @@ export async function syncDirectory(path: string): Promise<void> {
     await handle.close();
   }
 }
-export async function atomicWrite(
+export async function atomicWriteText(
   path: string,
-  value: unknown,
+  content: string,
   mode = 0o600,
+  dirMode = 0o700,
 ): Promise<void> {
-  await fs.mkdir(dirname(path), { recursive: true, mode: 0o700 });
+  await fs.mkdir(dirname(path), { recursive: true, mode: dirMode });
   const temporary = `${path}.${randomUUID()}.tmp`;
   const handle = await fs.open(temporary, 'wx', mode);
   try {
     await handle.chmod(mode);
-    await handle.writeFile(JSON.stringify(value) + '\n');
+    await handle.writeFile(content, 'utf8');
     await handle.sync();
   } finally {
     await handle.close();
   }
   await fs.rename(temporary, path);
   await syncDirectory(dirname(path));
+}
+export async function atomicWrite(
+  path: string,
+  value: unknown,
+  mode = 0o600,
+  dirMode = 0o700,
+): Promise<void> {
+  await atomicWriteText(path, JSON.stringify(value) + '\n', mode, dirMode);
 }
 export async function readJson<T>(path: string): Promise<T> {
   return JSON.parse(await fs.readFile(path, 'utf8')) as T;
