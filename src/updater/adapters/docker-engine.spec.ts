@@ -11,6 +11,7 @@ import {
   DEFAULT_ACR_DOMAIN,
   DockerContainer,
   DockerEngine,
+  hasDynamicPublishedPorts,
   parseOfficialImage,
   replacementConfig,
   resolvePlatformDigestFromGhcrIndex,
@@ -267,7 +268,9 @@ describe('DockerEngine API client and container replacement config', () => {
         },
       },
       HostConfig: {
-        PortBindings: { '3000/tcp': [{ HostIp: '127.0.0.1', HostPort: '0' }] },
+        PortBindings: {
+          '3000/tcp': [{ HostIp: '127.0.0.1', HostPort: '21114' }],
+        },
         Binds: ['/volume1/docker/console/data:/data'],
       },
       Mounts: [
@@ -337,8 +340,9 @@ describe('DockerEngine API client and container replacement config', () => {
       'com.docker.compose.service': 'rustdesk-console',
     });
     expect(next.HostConfig.PortBindings).toEqual({
-      '3000/tcp': [{ HostIp: '127.0.0.1', HostPort: '49155' }],
+      '3000/tcp': [{ HostIp: '127.0.0.1', HostPort: '21114' }],
     });
+    expect(next.ExposedPorts?.['3000/tcp']).toEqual({});
     expect(next.HostConfig.Mounts).toContainEqual({
       Type: 'volume',
       Source: 'anon-vol-1',
@@ -459,7 +463,7 @@ describe('DockerEngine API client and container replacement config', () => {
     ]);
   });
 
-  test('replacementConfig handles JSON null Env, container: network mode ExposedPorts, copy/unbindable bind options, and empty live port array fallback', () => {
+  test('replacementConfig handles JSON null Env, container: network mode ExposedPorts, copy/unbindable bind options, and rejects dynamic host ports', () => {
     const container: DockerContainer = {
       Id: 'fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210',
       Name: '/sidecar-net-console',
@@ -511,8 +515,8 @@ describe('DockerEngine API client and container replacement config', () => {
     // Both bind targets recognized despite copy/runbindable options -> no duplicate HostConfig.Mounts.
     expect(next.HostConfig.Mounts).toEqual([]);
 
-    // Empty `[]` live Ports entry must fall back to savedPorts.
-    const bridgeContainer: DockerContainer = {
+    // Dynamic host port bindings (empty HostPort or PublishAllPorts) must be rejected.
+    const dynamicPortContainer: DockerContainer = {
       ...container,
       HostConfig: {
         NetworkMode: 'bridge',
@@ -520,23 +524,20 @@ describe('DockerEngine API client and container replacement config', () => {
       },
       NetworkSettings: {
         Networks: { bridge: {} },
-        Ports: { '3000/tcp': [] },
+        Ports: {},
       },
     };
-    const withPorts = replacementConfig(
-      bridgeContainer,
-      {},
-      {},
-      'databk/rustdesk-console:1.13.0',
-      { '3000/tcp': [{ HostIp: '0.0.0.0', HostPort: '32788' }] },
-    );
-    expect(withPorts.HostConfig.PortBindings?.['3000/tcp']).toEqual([
-      { HostIp: '0.0.0.0', HostPort: '32788' },
-    ]);
+    expect(() =>
+      replacementConfig(
+        dynamicPortContainer,
+        {},
+        {},
+        'databk/rustdesk-console:1.13.0',
+      ),
+    ).toThrow(/Dynamic host port bindings are not supported/);
 
-    // docker run -P (PublishAllPorts) with empty PortBindings must materialize captured ports while preserving explicit fixed bindings.
     const publishAllContainer: DockerContainer = {
-      ...bridgeContainer,
+      ...dynamicPortContainer,
       HostConfig: {
         NetworkMode: 'bridge',
         PublishAllPorts: true,
@@ -544,28 +545,15 @@ describe('DockerEngine API client and container replacement config', () => {
           '21114/tcp': [{ HostIp: '127.0.0.1', HostPort: '21114' }],
         },
       },
-      NetworkSettings: {
-        Networks: { bridge: {} },
-        Ports: {},
-      },
     };
-    const withPublishAll = replacementConfig(
-      publishAllContainer,
-      {},
-      {},
-      'databk/rustdesk-console:1.13.0',
-      {
-        '3000/tcp': [{ HostIp: '0.0.0.0', HostPort: '49152' }],
-        '21114/tcp': [{ HostIp: '127.0.0.1', HostPort: '21114' }],
-      },
-    );
-    expect(withPublishAll.HostConfig.PortBindings?.['3000/tcp']).toEqual([
-      { HostIp: '0.0.0.0', HostPort: '49152' },
-    ]);
-    expect(withPublishAll.HostConfig.PortBindings?.['21114/tcp']).toEqual([
-      { HostIp: '127.0.0.1', HostPort: '21114' },
-    ]);
-    expect(withPublishAll.ExposedPorts?.['3000/tcp']).toEqual({});
+    expect(() =>
+      replacementConfig(
+        publishAllContainer,
+        {},
+        {},
+        'databk/rustdesk-console:1.13.0',
+      ),
+    ).toThrow(/Dynamic host port bindings are not supported/);
   });
 
   test('resolvePlatformDigestFromGhcrIndex verifies index SHA-256 and selects amd64/arm64 digests', async () => {
@@ -621,42 +609,236 @@ describe('DockerEngine API client and container replacement config', () => {
     }
   });
 
-  test('execCommand demuxes multi-frame stdout and stderr Docker attach streams', async () => {
-    const frame = (type: number, text: string) => {
-      const data = Buffer.from(text, 'utf8');
-      const header = Buffer.alloc(8);
-      header[0] = type;
-      header.writeUInt32BE(data.length, 4);
-      return Buffer.concat([header, data]);
+  test('replacementConfig preserves endpoint Links, migrates legacy MacAddress, updates com.docker.compose.image, and attaches extraLabels', () => {
+    const stopped: DockerContainer = {
+      Id: 'abcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890',
+      Name: '/proj-rustdesk-console-1',
+      Image: 'sha256:old',
+      State: { Running: false, Status: 'exited' },
+      Config: {
+        Image: 'databk/rustdesk-console:latest',
+        MacAddress: '02:42:ac:11:00:99',
+        Labels: {
+          'com.docker.compose.project': 'proj',
+          'com.docker.compose.service': 'rustdesk-console',
+          'com.docker.compose.image': 'sha256:old',
+        },
+      },
+      HostConfig: {
+        PortBindings: {
+          '3000/tcp': [{ HostIp: '127.0.0.1', HostPort: '3000' }],
+        },
+      },
+      Mounts: [],
+      NetworkSettings: {
+        Networks: {
+          proj_default: {
+            Aliases: ['rustdesk-console', 'abcdef123456'],
+            Links: ['db:database'],
+          },
+        },
+      },
     };
-    const multiplexed = Buffer.concat([
-      frame(2, 'ignored-stderr'),
-      frame(1, '{"ready":'),
-      frame(2, 'more-stderr'),
-      frame(1, 'true}'),
-    ]);
-    const engine = await startMockDaemon((req, _body, res) => {
-      if (req.method === 'POST' && req.url === '/containers/backend/exec') {
-        res.end(JSON.stringify({ Id: 'exec-1' }));
-        return;
-      }
-      if (req.method === 'POST' && req.url === '/exec/exec-1/start') {
-        res.end(multiplexed);
-        return;
-      }
-      if (req.method === 'GET' && req.url === '/exec/exec-1/json') {
-        res.end(JSON.stringify({ Running: false, ExitCode: 0 }));
-        return;
-      }
-      res.statusCode = 404;
-      res.end();
-    });
-    const res = await engine.execCommand(
-      'backend',
-      ['node', '-v'],
-      5000,
-      '1000',
+    expect(hasDynamicPublishedPorts(stopped)).toBe(false);
+    expect(
+      hasDynamicPublishedPorts({
+        ...stopped,
+        HostConfig: { PublishAllPorts: true },
+      }),
+    ).toBe(true);
+    expect(
+      hasDynamicPublishedPorts({
+        ...stopped,
+        HostConfig: {
+          PortBindings: { '80/tcp': [{ HostIp: '0.0.0.0', HostPort: '' }] },
+        },
+      }),
+    ).toBe(true);
+
+    const next = replacementConfig(
+      stopped,
+      {},
+      {},
+      'databk/rustdesk-console@sha256:new',
+      {
+        nextImageId: 'sha256:new-image-id',
+        extraLabels: {
+          'io.rustdesk-console.tracks-latest': 'databk/rustdesk-console',
+        },
+      },
     );
-    expect(res).toEqual({ exitCode: 0, stdout: '{"ready":true}' });
+    expect(next.MacAddress).toBeUndefined();
+    expect(next.Labels?.['com.docker.compose.image']).toBe(
+      'sha256:new-image-id',
+    );
+    expect(next.Labels?.['io.rustdesk-console.tracks-latest']).toBe(
+      'databk/rustdesk-console',
+    );
+    expect(next.NetworkingConfig?.EndpointsConfig.proj_default).toEqual({
+      IPAMConfig: undefined,
+      Links: ['db:database'],
+      Aliases: ['rustdesk-console'],
+      DriverOpts: undefined,
+      MacAddress: '02:42:ac:11:00:99',
+    });
+
+    // Running container with auto-assigned endpoint MAC (no Config.MacAddress) must not freeze runtime MAC.
+    const runningAutoMac: DockerContainer = {
+      ...stopped,
+      State: { Running: true },
+      Config: { Image: 'databk/rustdesk-console:latest' },
+      NetworkSettings: {
+        Networks: {
+          proj_default: {
+            Aliases: ['rustdesk-console'],
+            MacAddress: '02:42:ac:12:00:02',
+          },
+        },
+      },
+    };
+    const nextRunning = replacementConfig(
+      runningAutoMac,
+      {},
+      {},
+      'databk/rustdesk-console@sha256:new',
+    );
+    expect(
+      nextRunning.NetworkingConfig?.EndpointsConfig.proj_default.MacAddress,
+    ).toBeUndefined();
+  });
+
+  test('streams NDJSON pull errors, maps HTTP 409 to DOCKER_CONFLICT with stderr diagnostics, and untags images idempotently', async () => {
+    const stderrSpy = jest
+      .spyOn(process.stderr, 'write')
+      .mockImplementation(() => true);
+    let mode: 'stream-error' | 'conflict' | 'untag-404' = 'stream-error';
+    try {
+      const engine = await startMockDaemon((req, _body, res) => {
+        if (
+          req.method === 'POST' &&
+          req.url?.startsWith('/images/create') &&
+          mode === 'stream-error'
+        ) {
+          res.write('{"status":"Pulling"}\n');
+          res.end('{"errorDetail":{"message":"manifest unknown"}}\n');
+          return;
+        }
+        if (mode === 'conflict') {
+          res.statusCode = 409;
+          res.end(
+            JSON.stringify({ message: 'Conflict: port is already allocated' }),
+          );
+          return;
+        }
+        if (req.method === 'DELETE' && req.url?.startsWith('/images/')) {
+          res.statusCode = mode === 'untag-404' ? 404 : 200;
+          res.end(mode === 'untag-404' ? '' : JSON.stringify([]));
+          return;
+        }
+        res.end(JSON.stringify({}));
+      });
+
+      await expect(
+        engine.pullAndVerify({
+          source: {
+            registry: 'dockerhub',
+            repository: 'databk/rustdesk-console',
+          },
+          component: 'backend',
+          version: '1.13.0',
+          manifestSha256: 'a'.repeat(64),
+        }),
+      ).rejects.toMatchObject({ code: 'IMAGE_PULL_FAILED' });
+
+      mode = 'conflict';
+      await expect(engine.start('busy-container')).rejects.toMatchObject({
+        code: 'DOCKER_CONFLICT',
+      });
+      expect(stderrSpy).toHaveBeenCalledWith(
+        expect.stringContaining('Conflict: port is already allocated'),
+      );
+
+      mode = 'untag-404';
+      await expect(
+        engine.untagImage('databk/rustdesk-console', 'latest'),
+      ).resolves.toBeUndefined();
+    } finally {
+      stderrSpy.mockRestore();
+    }
+  });
+
+  test('resolvePlatformDigestFromGhcrIndex prefers arm64/v8, rejects non-index payloads, and does not retry 404', async () => {
+    const v8Digest = '1'.repeat(64);
+    const otherDigest = '2'.repeat(64);
+    const indexPayload = Buffer.from(
+      JSON.stringify({
+        manifests: [
+          {
+            digest: `sha256:${otherDigest}`,
+            platform: { os: 'linux', architecture: 'arm64', variant: 'v9' },
+          },
+          {
+            digest: `sha256:${v8Digest}`,
+            platform: { os: 'linux', architecture: 'arm64', variant: 'v8' },
+          },
+        ],
+      }),
+      'utf8',
+    );
+    const indexSha = createHash('sha256').update(indexPayload).digest('hex');
+
+    const singleArchPayload = Buffer.from(
+      JSON.stringify({ schemaVersion: 2, config: {} }),
+      'utf8',
+    );
+    const singleArchSha = createHash('sha256')
+      .update(singleArchPayload)
+      .digest('hex');
+
+    let indexCalls = 0;
+    let scenario: 'v8' | 'single' | '404' = 'v8';
+    const fetchSpy = jest
+      .spyOn(globalThis, 'fetch')
+      .mockImplementation((input) => {
+        const url =
+          typeof input === 'string'
+            ? input
+            : input instanceof URL
+              ? input.href
+              : input.url;
+        if (url.startsWith('https://ghcr.io/token')) {
+          return Promise.resolve(
+            new Response(JSON.stringify({ token: 't' }), { status: 200 }),
+          );
+        }
+        indexCalls += 1;
+        if (scenario === '404') {
+          return Promise.resolve(new Response('not found', { status: 404 }));
+        }
+        return Promise.resolve(
+          new Response(scenario === 'v8' ? indexPayload : singleArchPayload, {
+            status: 200,
+          }),
+        );
+      });
+    try {
+      expect(
+        await resolvePlatformDigestFromGhcrIndex('backend', indexSha, 'arm64'),
+      ).toBe(v8Digest);
+
+      scenario = 'single';
+      await expect(
+        resolvePlatformDigestFromGhcrIndex('backend', singleArchSha, 'arm64'),
+      ).rejects.toMatchObject({ code: 'ARTIFACT_DIGEST_MISMATCH' });
+
+      scenario = '404';
+      indexCalls = 0;
+      await expect(
+        resolvePlatformDigestFromGhcrIndex('backend', indexSha, 'arm64'),
+      ).rejects.toMatchObject({ code: 'RELEASE_CATALOG_UNAVAILABLE' });
+      expect(indexCalls).toBe(1);
+    } finally {
+      fetchSpy.mockRestore();
+    }
   });
 });

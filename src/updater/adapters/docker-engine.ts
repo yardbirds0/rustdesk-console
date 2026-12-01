@@ -3,8 +3,18 @@ import { Component } from '../contracts';
 import { assert, UpdateError } from '../errors';
 import {
   containerFingerprint,
+  type DockerConfig,
+  type DockerContainer,
+  type DockerContainerSummary,
+  type DockerCreate,
+  type DockerEndpoint,
+  type DockerHostConfig,
+  type DockerImage,
+  type DockerMount,
+  hasDynamicPublishedPorts,
   networkEndpoint,
   replacementConfig,
+  type ReplacementConfigOptions,
 } from './docker-container-config';
 import {
   buildPullPath,
@@ -21,6 +31,7 @@ export {
   buildPullPath,
   containerFingerprint,
   DEFAULT_ACR_DOMAIN,
+  hasDynamicPublishedPorts,
   networkEndpoint,
   parseOfficialImage,
   replacementConfig,
@@ -28,130 +39,107 @@ export {
   targetImageReference,
   usesLatestTag,
 };
-export type { OfficialImageSource, PlatformDigestResolver };
+export type {
+  DockerConfig,
+  DockerContainer,
+  DockerContainerSummary,
+  DockerCreate,
+  DockerEndpoint,
+  DockerHostConfig,
+  DockerImage,
+  DockerMount,
+  OfficialImageSource,
+  PlatformDigestResolver,
+  ReplacementConfigOptions,
+};
 
-export interface DockerConfig extends Record<string, unknown> {
-  Env?: string[];
-  Labels?: Record<string, string>;
-  Hostname?: string;
-  Image?: string;
-  Cmd?: string[] | null;
-  Entrypoint?: string[] | null;
-  Healthcheck?: { Test?: string[] };
-  ExposedPorts?: Record<string, Record<string, never>>;
-  Volumes?: Record<string, Record<string, never>>;
-  MacAddress?: string;
+function sanitizeDiagnosticText(raw: string): string {
+  return Array.from(raw)
+    .map((ch) => {
+      const code = ch.charCodeAt(0);
+      return code < 32 || code === 127 ? ' ' : ch;
+    })
+    .join('')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 200);
 }
 
-export interface DockerMount extends Record<string, unknown> {
-  Type: string;
-  Source?: string;
-  Target: string;
-  ReadOnly?: boolean;
-  BindOptions?: Record<string, unknown>;
-  VolumeOptions?: {
-    NoCopy?: boolean;
-    Subpath?: string;
-    [key: string]: unknown;
-  };
-}
-
-export interface DockerHostConfig extends Record<string, unknown> {
-  Mounts?: DockerMount[];
-  Binds?: string[];
-  Links?: string[] | null;
-  VolumesFrom?: string[] | null;
-  ExtraHosts?: string[] | null;
-  Dns?: string[] | null;
-  DnsSearch?: string[] | null;
-  DnsOptions?: string[] | null;
-  NetworkMode?: string;
-  UTSMode?: string;
-  RestartPolicy?: { Name: string; MaximumRetryCount?: number };
-  PublishAllPorts?: boolean;
-  PortBindings?: Record<string, { HostIp: string; HostPort: string }[]>;
-}
-
-export interface DockerEndpoint {
-  IPAMConfig?: Record<string, unknown> | null;
-  Aliases?: string[] | null;
-  DriverOpts?: Record<string, string> | null;
-  IPAddress?: string;
-  GlobalIPv6Address?: string;
-  GwPriority?: number;
-}
-
-export interface DockerCreate extends DockerConfig {
-  HostConfig: DockerHostConfig;
-  NetworkingConfig?: { EndpointsConfig: Record<string, DockerEndpoint> };
-}
-
-export interface DockerContainerSummary {
-  Id: string;
-  Names?: string[];
-  Image: string;
-  ImageID?: string;
-  State?: string;
-  Labels?: Record<string, string>;
-}
-
-export interface DockerContainer {
-  Id: string;
-  Name: string;
-  Image: string;
-  Config: DockerConfig;
-  HostConfig: DockerHostConfig;
-  State: { Running: boolean; Status?: string };
-  Mounts: {
-    Type: string;
-    Name?: string;
-    Source: string;
-    Destination: string;
-    RW: boolean;
-    Propagation?: string;
-  }[];
-  NetworkSettings: {
-    Networks: Record<string, DockerEndpoint>;
-    Ports?: Record<string, { HostIp: string; HostPort: string }[] | null>;
-  };
-}
-
-export interface DockerImage {
-  Id: string;
-  Config: DockerConfig;
-  RepoDigests?: string[];
-  RepoTags?: string[];
-}
-
-function demuxDockerExecStdout(raw: Buffer): string {
-  if (
-    raw.length >= 8 &&
-    (raw[0] === 0 || raw[0] === 1 || raw[0] === 2) &&
-    raw[1] === 0 &&
-    raw[2] === 0 &&
-    raw[3] === 0
-  ) {
-    const stdoutChunks: Buffer[] = [];
-    let offset = 0;
-    while (offset + 8 <= raw.length) {
-      const streamType = raw[offset];
-      const frameLen = raw.readUInt32BE(offset + 4);
-      offset += 8;
-      const end = Math.min(offset + frameLen, raw.length);
-      if (streamType === 1) {
-        stdoutChunks.push(raw.subarray(offset, end));
-      }
-      offset = end;
+function formatDockerErrorDetail(body: Buffer): string {
+  const raw = body.toString('utf8').trim();
+  if (!raw) return '';
+  let message = raw;
+  try {
+    const parsed = JSON.parse(raw) as { message?: unknown };
+    if (typeof parsed?.message === 'string' && parsed.message.trim()) {
+      message = parsed.message.trim();
     }
-    return Buffer.concat(stdoutChunks).toString('utf8');
+  } catch {
+    /* Non-JSON daemon error body. */
   }
-  return raw.toString('utf8');
+  return sanitizeDiagnosticText(message);
 }
+
+function buildHttpError(
+  method: string,
+  path: string,
+  statusCode: number,
+  body: Buffer,
+): UpdateError {
+  if (statusCode !== 404) {
+    const safePath = path.split('?')[0];
+    const detail = formatDockerErrorDetail(body);
+    process.stderr.write(
+      `Docker Engine HTTP ${statusCode} ${method} ${safePath}${detail ? `: ${detail}` : ''}\n`,
+    );
+  }
+  const code =
+    statusCode === 404
+      ? 'DOCKER_NOT_FOUND'
+      : statusCode === 409
+        ? 'DOCKER_CONFLICT'
+        : 'DOCKER_OPERATION_FAILED';
+  return new UpdateError(
+    code,
+    'Docker could not complete the requested operation; check container state and daemon access.',
+    statusCode === 409 ? 409 : 503,
+  );
+}
+
+const MAX_NDJSON_LINE_BYTES = 1024 * 1024;
+const MAX_ERROR_BODY_BYTES = 64 * 1024;
 
 export class DockerEngine {
   constructor(readonly socket: string) {}
 
-  async requestRaw(
+  private buildRequestOptions(
+    method: string,
+    path: string,
+    timeout: number,
+    headers: Record<string, string | number>,
+  ) {
+    const isHttpLoopback = /^http:\/\/127\.0\.0\.1:\d+$/.test(this.socket);
+    if (isHttpLoopback) {
+      const url = new URL(path, this.socket);
+      return {
+        hostname: url.hostname,
+        port: Number(url.port),
+        path: url.pathname + url.search,
+        method,
+        timeout,
+        headers,
+      };
+    }
+    return {
+      socketPath: this.socket,
+      path,
+      method,
+      timeout,
+      headers,
+    };
+  }
+
+  private async requestRaw(
     method: string,
     path: string,
     body?: Buffer | string,
@@ -172,26 +160,7 @@ export class DockerEngine {
             'Content-Length': payload.byteLength,
           }
         : {};
-      const isHttpLoopback = /^http:\/\/127\.0\.0\.1:\d+$/.test(this.socket);
-      const options = isHttpLoopback
-        ? (() => {
-            const url = new URL(path, this.socket);
-            return {
-              hostname: url.hostname,
-              port: Number(url.port),
-              path: url.pathname + url.search,
-              method,
-              timeout,
-              headers,
-            };
-          })()
-        : {
-            socketPath: this.socket,
-            path,
-            method,
-            timeout,
-            headers,
-          };
+      const options = this.buildRequestOptions(method, path, timeout, headers);
 
       const req = httpRequest(options, (response) => {
         const chunks: Buffer[] = [];
@@ -223,16 +192,9 @@ export class DockerEngine {
         );
         response.on('end', () => {
           const buf = Buffer.concat(chunks);
-          if ((response.statusCode ?? 500) >= 400) {
-            rejectCall(
-              new UpdateError(
-                response.statusCode === 404
-                  ? 'DOCKER_NOT_FOUND'
-                  : 'DOCKER_OPERATION_FAILED',
-                'Docker could not complete the requested operation; check container state and daemon access.',
-                503,
-              ),
-            );
+          const status = response.statusCode ?? 500;
+          if (status >= 400) {
+            rejectCall(buildHttpError(method, path, status, buf));
             return;
           }
           resolveCall(buf);
@@ -262,6 +224,171 @@ export class DockerEngine {
     });
   }
 
+  private async streamPullNdjson(
+    path: string,
+    timeout = 600_000,
+  ): Promise<void> {
+    return new Promise((resolveStream, rejectStream) => {
+      let settled = false;
+      const fail = (error: Error) => {
+        if (settled) return;
+        settled = true;
+        rejectStream(error);
+      };
+      const succeed = () => {
+        if (settled) return;
+        settled = true;
+        resolveStream();
+      };
+      const options = this.buildRequestOptions('POST', path, timeout, {});
+      const req = httpRequest(options, (response) => {
+        const abort = (error: UpdateError) => {
+          fail(error);
+          response.destroy();
+          req.destroy();
+        };
+        const status = response.statusCode ?? 500;
+        if (status >= 400) {
+          const errChunks: Buffer[] = [];
+          let errSize = 0;
+          response.on('data', (chunk: Buffer) => {
+            if (errSize < MAX_ERROR_BODY_BYTES) {
+              const slice = chunk.subarray(0, MAX_ERROR_BODY_BYTES - errSize);
+              errChunks.push(slice);
+              errSize += slice.length;
+            }
+          });
+          response.on('end', () =>
+            fail(
+              buildHttpError('POST', path, status, Buffer.concat(errChunks)),
+            ),
+          );
+          response.on('error', () =>
+            fail(
+              new UpdateError(
+                'IMAGE_PULL_FAILED',
+                'The Docker daemon stream terminated unexpectedly.',
+                503,
+              ),
+            ),
+          );
+          return;
+        }
+
+        let remainder = '';
+        const inspectLine = (line: string): void => {
+          const trimmed = line.trim();
+          if (!trimmed) return;
+          let row: { error?: unknown; errorDetail?: unknown };
+          try {
+            row = JSON.parse(trimmed) as {
+              error?: unknown;
+              errorDetail?: unknown;
+            };
+          } catch {
+            abort(
+              new UpdateError(
+                'IMAGE_PULL_FAILED',
+                'Docker returned an unreadable image pull stream.',
+              ),
+            );
+            return;
+          }
+          if (row?.error || row?.errorDetail) {
+            const detail =
+              typeof row.error === 'string'
+                ? row.error
+                : typeof (row.errorDetail as { message?: unknown })?.message ===
+                    'string'
+                  ? String((row.errorDetail as { message: string }).message)
+                  : '';
+            if (detail) {
+              process.stderr.write(
+                `Docker pull error: ${sanitizeDiagnosticText(detail)}\n`,
+              );
+            }
+            abort(
+              new UpdateError(
+                'IMAGE_PULL_FAILED',
+                'Docker could not download the target image. Check registry connectivity and mirror settings.',
+              ),
+            );
+          }
+        };
+
+        response.on('data', (chunk: Buffer) => {
+          if (settled) return;
+          remainder += chunk.toString('utf8');
+          let newlineIdx = remainder.indexOf('\n');
+          while (newlineIdx >= 0) {
+            const line = remainder.slice(0, newlineIdx);
+            remainder = remainder.slice(newlineIdx + 1);
+            if (Buffer.byteLength(line, 'utf8') > MAX_NDJSON_LINE_BYTES) {
+              abort(
+                new UpdateError(
+                  'DOCKER_RESPONSE_TOO_LARGE',
+                  'The Docker daemon response exceeded the maximum allowed size.',
+                  503,
+                ),
+              );
+              return;
+            }
+            inspectLine(line);
+            if (settled) return;
+            newlineIdx = remainder.indexOf('\n');
+          }
+          if (Buffer.byteLength(remainder, 'utf8') > MAX_NDJSON_LINE_BYTES) {
+            abort(
+              new UpdateError(
+                'DOCKER_RESPONSE_TOO_LARGE',
+                'The Docker daemon response exceeded the maximum allowed size.',
+                503,
+              ),
+            );
+          }
+        });
+        response.on('error', (error) =>
+          fail(
+            error instanceof UpdateError
+              ? error
+              : new UpdateError(
+                  'IMAGE_PULL_FAILED',
+                  'The Docker daemon stream terminated unexpectedly.',
+                  503,
+                ),
+          ),
+        );
+        response.on('end', () => {
+          if (settled) return;
+          if (remainder.trim()) inspectLine(remainder);
+          succeed();
+        });
+      });
+      req.on('timeout', () => {
+        fail(
+          new UpdateError(
+            'DOCKER_SOCKET_TIMEOUT',
+            'The Docker operation timed out.',
+            503,
+          ),
+        );
+        req.destroy();
+      });
+      req.on('error', (error) =>
+        fail(
+          error instanceof UpdateError
+            ? error
+            : new UpdateError(
+                'DOCKER_SOCKET_UNAVAILABLE',
+                'Cannot connect to the configured Docker socket.',
+                503,
+              ),
+        ),
+      );
+      req.end();
+    });
+  }
+
   async call<T = unknown>(
     method: string,
     path: string,
@@ -278,11 +405,15 @@ export class DockerEngine {
       32 * 1024 * 1024,
     );
     const text = buf.toString('utf8');
-    if (!text) return undefined as T;
+    if (!text.trim()) return undefined as T;
     try {
       return JSON.parse(text) as T;
     } catch {
-      return text as T;
+      throw new UpdateError(
+        'DOCKER_OPERATION_FAILED',
+        'Docker returned an unreadable JSON response.',
+        503,
+      );
     }
   }
 
@@ -326,58 +457,18 @@ export class DockerEngine {
     );
   }
 
-  async execCommand(
-    containerName: string,
-    cmd: string[],
-    timeout = 10_000,
-    user?: string,
-  ): Promise<{ exitCode: number; stdout: string }> {
-    const created = await this.call<{ Id: string }>(
-      'POST',
-      `/containers/${encodeURIComponent(containerName)}/exec`,
-      {
-        AttachStdout: true,
-        AttachStderr: true,
-        Tty: false,
-        Cmd: cmd,
-        ...(user ? { User: user } : {}),
-      },
-      timeout,
-    );
-    const raw = await this.requestRaw(
-      'POST',
-      `/exec/${encodeURIComponent(created.Id)}/start`,
-      JSON.stringify({ Detach: false, Tty: false }),
-      'application/json',
-      timeout,
-    );
-    let inspected: { Running?: boolean; ExitCode?: number | null } = {
-      Running: true,
-      ExitCode: null,
-    };
-    for (let attempt = 0; attempt < 20; attempt++) {
-      inspected = await this.call<{
-        Running?: boolean;
-        ExitCode?: number | null;
-      }>(
-        'GET',
-        `/exec/${encodeURIComponent(created.Id)}/json`,
-        undefined,
-        timeout,
+  async untagImage(repo: string, tag: string): Promise<void> {
+    try {
+      await this.call(
+        'DELETE',
+        `/images/${encodeURIComponent(`${repo}:${tag}`)}?noprune=1`,
       );
-      if (
-        inspected.Running !== true &&
-        typeof inspected.ExitCode === 'number'
-      ) {
-        break;
+    } catch (error) {
+      if (error instanceof UpdateError && error.code === 'DOCKER_NOT_FOUND') {
+        return;
       }
-      await new Promise((r) => setTimeout(r, 50));
+      throw error;
     }
-    return {
-      exitCode:
-        typeof inspected.ExitCode === 'number' ? inspected.ExitCode : -1,
-      stdout: demuxDockerExecStdout(raw),
-    };
   }
 
   async pullAndVerify(options: {
@@ -405,34 +496,9 @@ export class DockerEngine {
         : manifestSha256;
 
     const digestTag = `sha256:${expectedSha256}`;
-    const output = await this.call<unknown>(
-      'POST',
+    await this.streamPullNdjson(
       buildPullPath(source.repository, digestTag),
-      undefined,
       600_000,
-    );
-    let rows: { error?: unknown; errorDetail?: unknown }[];
-    try {
-      rows = (
-        typeof output === 'string'
-          ? output
-              .split('\n')
-              .filter((line) => line.trim().length > 0)
-              .map((line) => JSON.parse(line) as unknown)
-          : output
-            ? [output]
-            : []
-      ) as { error?: unknown; errorDetail?: unknown }[];
-    } catch {
-      throw new UpdateError(
-        'IMAGE_PULL_FAILED',
-        'Docker returned an unreadable image pull stream.',
-      );
-    }
-    assert(
-      !rows.some((row) => row?.error || row?.errorDetail),
-      'IMAGE_PULL_FAILED',
-      'Docker could not download the target image. Check registry connectivity and mirror settings.',
     );
 
     const inspected = await this.image(`${source.repository}@${digestTag}`);

@@ -138,7 +138,11 @@ export const resolvePlatformDigestFromGhcrIndex: PlatformDigestResolver =
     const targetArch = arch === 'arm64' ? 'arm64' : 'amd64';
     let rawIndex: Buffer | undefined;
     let lastError: unknown;
+    const isNonRetryableStatus = (status: number) =>
+      status === 400 || status === 401 || status === 403 || status === 404;
+
     for (let attempt = 0; attempt < 3; attempt++) {
+      let retryable = true;
       try {
         const tokenRes = await fetch(
           `https://ghcr.io/token?scope=repository:${repository}:pull`,
@@ -147,11 +151,13 @@ export const resolvePlatformDigestFromGhcrIndex: PlatformDigestResolver =
             signal: AbortSignal.timeout(15_000),
           },
         );
-        assert(
-          tokenRes.ok,
-          'RELEASE_CATALOG_UNAVAILABLE',
-          'Could not obtain GHCR manifest verification token.',
-        );
+        if (!tokenRes.ok) {
+          retryable = !isNonRetryableStatus(tokenRes.status);
+          throw new UpdateError(
+            'RELEASE_CATALOG_UNAVAILABLE',
+            'Could not obtain GHCR manifest verification token.',
+          );
+        }
         const tokenRaw = await readBoundedResponse(tokenRes);
         const tokenJson = JSON.parse(tokenRaw.toString('utf8')) as {
           token?: string;
@@ -174,18 +180,19 @@ export const resolvePlatformDigestFromGhcrIndex: PlatformDigestResolver =
             },
           },
         );
-        assert(
-          indexRes.ok,
-          'RELEASE_CATALOG_UNAVAILABLE',
-          'Could not fetch the official OCI index descriptor for digest verification.',
-        );
+        if (!indexRes.ok) {
+          retryable = !isNonRetryableStatus(indexRes.status);
+          throw new UpdateError(
+            'RELEASE_CATALOG_UNAVAILABLE',
+            'Could not fetch the official OCI index descriptor for digest verification.',
+          );
+        }
         rawIndex = await readBoundedResponse(indexRes);
         break;
       } catch (error) {
         lastError = error;
-        if (attempt < 2) {
-          await new Promise((resolveSleep) => setTimeout(resolveSleep, 1_000));
-        }
+        if (!retryable || attempt === 2) break;
+        await new Promise((resolveSleep) => setTimeout(resolveSleep, 1_000));
       }
     }
     if (!rawIndex) {
@@ -206,16 +213,29 @@ export const resolvePlatformDigestFromGhcrIndex: PlatformDigestResolver =
     const parsed = JSON.parse(rawIndex.toString('utf8')) as {
       manifests?: {
         digest?: string;
-        platform?: { os?: string; architecture?: string };
+        platform?: { os?: string; architecture?: string; variant?: string };
       }[];
     };
-    const matched = parsed.manifests?.find(
+    assert(
+      Array.isArray(parsed.manifests),
+      'ARTIFACT_DIGEST_MISMATCH',
+      'The GHCR payload is not a multi-architecture OCI image index.',
+    );
+    const validForArch = parsed.manifests.filter(
       (entry) =>
         entry.platform?.os === 'linux' &&
         entry.platform?.architecture === targetArch &&
         typeof entry.digest === 'string' &&
         /^sha256:[a-f0-9]{64}$/.test(entry.digest),
     );
+    const matched =
+      (targetArch === 'arm64'
+        ? validForArch.find(
+            (entry) =>
+              !entry.platform?.variant || entry.platform.variant === 'v8',
+          )
+        : validForArch.find((entry) => !entry.platform?.variant)) ??
+      validForArch[0];
     assert(
       matched?.digest,
       'ARTIFACT_DIGEST_MISMATCH',

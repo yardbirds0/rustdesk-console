@@ -1,12 +1,101 @@
 import { posix } from 'node:path';
 import { assert } from '../errors';
-import type {
-  DockerConfig,
-  DockerContainer,
-  DockerCreate,
-  DockerEndpoint,
-  DockerHostConfig,
-} from './docker-engine';
+
+export interface DockerConfig extends Record<string, unknown> {
+  Env?: string[];
+  Labels?: Record<string, string>;
+  Hostname?: string;
+  Image?: string;
+  Cmd?: string[] | null;
+  Entrypoint?: string[] | null;
+  Healthcheck?: { Test?: string[] };
+  ExposedPorts?: Record<string, Record<string, never>>;
+  Volumes?: Record<string, Record<string, never>>;
+  MacAddress?: string;
+}
+
+export interface DockerMount extends Record<string, unknown> {
+  Type: string;
+  Source?: string;
+  Target: string;
+  ReadOnly?: boolean;
+  BindOptions?: Record<string, unknown>;
+  VolumeOptions?: {
+    NoCopy?: boolean;
+    Subpath?: string;
+    [key: string]: unknown;
+  };
+}
+
+export interface DockerHostConfig extends Record<string, unknown> {
+  Mounts?: DockerMount[];
+  Binds?: string[];
+  Links?: string[] | null;
+  VolumesFrom?: string[] | null;
+  ExtraHosts?: string[] | null;
+  Dns?: string[] | null;
+  DnsSearch?: string[] | null;
+  DnsOptions?: string[] | null;
+  NetworkMode?: string;
+  UTSMode?: string;
+  AutoRemove?: boolean;
+  RestartPolicy?: { Name: string; MaximumRetryCount?: number };
+  PublishAllPorts?: boolean;
+  PortBindings?: Record<string, { HostIp: string; HostPort: string }[]>;
+}
+
+export interface DockerEndpoint {
+  IPAMConfig?: Record<string, unknown> | null;
+  Links?: string[] | null;
+  Aliases?: string[] | null;
+  DriverOpts?: Record<string, string> | null;
+  MacAddress?: string;
+  IPAddress?: string;
+  GlobalIPv6Address?: string;
+  GwPriority?: number;
+}
+
+export interface DockerCreate extends DockerConfig {
+  HostConfig: DockerHostConfig;
+  NetworkingConfig?: { EndpointsConfig: Record<string, DockerEndpoint> };
+}
+
+export interface DockerContainerSummary {
+  Id: string;
+  Names?: string[];
+  Image: string;
+  ImageID?: string;
+  State?: string;
+  Labels?: Record<string, string>;
+}
+
+export interface DockerContainer {
+  Id: string;
+  Name: string;
+  Image: string;
+  Config: DockerConfig;
+  HostConfig: DockerHostConfig;
+  State: { Running: boolean; Status?: string };
+  Mounts: {
+    Type: string;
+    Name?: string;
+    Source: string;
+    Destination: string;
+    RW: boolean;
+    Propagation?: string;
+  }[];
+  NetworkSettings: {
+    Networks: Record<string, DockerEndpoint>;
+    Ports?: Record<string, { HostIp: string; HostPort: string }[] | null>;
+  };
+}
+
+export interface DockerImage {
+  Id: string;
+  Config: DockerConfig;
+  RepoDigests?: string[];
+  RepoTags?: string[];
+}
 
 const BUILD_IDENTITY_ENV = new Set(['APP_VERSION', 'SOURCE_COMMIT']);
 const BUILD_IDENTITY_LABELS = new Set([
@@ -14,16 +103,42 @@ const BUILD_IDENTITY_LABELS = new Set([
   'org.opencontainers.image.revision',
 ]);
 
+export interface ReplacementConfigOptions {
+  nextImageId?: string;
+  extraLabels?: Record<string, string>;
+}
+
+export function hasDynamicPublishedPorts(container: DockerContainer): boolean {
+  if (container.HostConfig?.PublishAllPorts === true) return true;
+  for (const bindings of Object.values(
+    container.HostConfig?.PortBindings ?? {},
+  )) {
+    if (
+      Array.isArray(bindings) &&
+      bindings.some((binding) => !binding.HostPort || binding.HostPort === '0')
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function networkEndpoint(
   container: DockerContainer,
   endpoint: DockerEndpoint,
 ): DockerEndpoint {
+  const preserveMac =
+    Boolean(endpoint.MacAddress) &&
+    (!container.State.Running ||
+      endpoint.MacAddress === container.Config.MacAddress);
   return {
     IPAMConfig: endpoint.IPAMConfig ?? undefined,
+    Links: endpoint.Links ?? undefined,
     Aliases: endpoint.Aliases?.filter(
       (alias) => alias !== container.Id && alias !== container.Id.slice(0, 12),
     ),
     DriverOpts: endpoint.DriverOpts ?? undefined,
+    ...(preserveMac ? { MacAddress: endpoint.MacAddress } : {}),
     ...(typeof endpoint.GwPriority === 'number'
       ? { GwPriority: endpoint.GwPriority }
       : {}),
@@ -90,55 +205,17 @@ function preservePortBindings(
   config: DockerConfig,
   host: DockerHostConfig,
   isContainerNetwork: boolean,
-  savedPorts?: DockerContainer['NetworkSettings']['Ports'],
 ): void {
-  for (const [port, bindings] of Object.entries(host.PortBindings ?? {})) {
-    if (!isContainerNetwork) {
-      config.ExposedPorts ??= {};
-      if (!(port in config.ExposedPorts)) {
-        config.ExposedPorts[port] = {};
-      }
-    }
-    if (
-      Array.isArray(bindings) &&
-      bindings.some((binding) => !binding.HostPort || binding.HostPort === '0')
-    ) {
-      const livePorts = container.NetworkSettings?.Ports?.[port];
-      const actual =
-        livePorts && livePorts.length > 0 ? livePorts : savedPorts?.[port];
-      assert(
-        actual?.length,
-        'DOCKER_PORT_UNRESOLVED',
-        'Dynamically allocated host ports could not be resolved from the running container.',
-      );
-      host.PortBindings![port] = structuredClone(actual);
-    }
-  }
-  if (!isContainerNetwork && host.PublishAllPorts) {
-    const publishedKeys = new Set<string>([
-      ...Object.keys(container.NetworkSettings?.Ports ?? {}),
-      ...Object.keys(savedPorts ?? {}),
-    ]);
-    for (const port of publishedKeys) {
-      const livePorts = container.NetworkSettings?.Ports?.[port];
-      const captured =
-        livePorts && livePorts.length > 0 ? livePorts : savedPorts?.[port];
-      if (!captured?.length) continue;
-      host.PortBindings ??= {};
-      const existingBindings = host.PortBindings[port];
-      const hasExplicitFixed =
-        Array.isArray(existingBindings) &&
-        existingBindings.length > 0 &&
-        existingBindings.every(
-          (binding) => Boolean(binding.HostPort) && binding.HostPort !== '0',
-        );
-      if (!hasExplicitFixed) {
-        host.PortBindings[port] = structuredClone(captured);
-      }
-      config.ExposedPorts ??= {};
-      if (!(port in config.ExposedPorts)) {
-        config.ExposedPorts[port] = {};
-      }
+  assert(
+    !hasDynamicPublishedPorts(container),
+    'DEPLOYMENT_DYNAMIC_PORTS_UNSUPPORTED',
+    'Dynamic host port bindings are not supported for automatic container recreation.',
+  );
+  if (isContainerNetwork) return;
+  for (const port of Object.keys(host.PortBindings ?? {})) {
+    config.ExposedPorts ??= {};
+    if (!(port in config.ExposedPorts)) {
+      config.ExposedPorts[port] = {};
     }
   }
 }
@@ -216,9 +293,10 @@ export function replacementConfig(
   oldDefaults: DockerConfig,
   nextDefaults: DockerConfig,
   image: string,
-  savedPorts?: DockerContainer['NetworkSettings']['Ports'],
+  options?: ReplacementConfigOptions,
 ): DockerCreate {
   const config = structuredClone(container.Config);
+  const legacyMac = config.MacAddress?.trim() || undefined;
   // Deprecated on Docker Engine 28+ (API v1.52+ returns 400 Bad Request).
   delete config.MacAddress;
 
@@ -269,6 +347,16 @@ export function replacementConfig(
     } as never;
   }
 
+  if (options?.nextImageId && config.Labels?.['com.docker.compose.image']) {
+    config.Labels['com.docker.compose.image'] = options.nextImageId;
+  }
+  if (options?.extraLabels) {
+    config.Labels = {
+      ...(config.Labels ?? {}),
+      ...options.extraLabels,
+    };
+  }
+
   config.Image = image;
   const host = structuredClone(container.HostConfig);
   const isContainerNetwork = Boolean(
@@ -292,7 +380,7 @@ export function replacementConfig(
     host.Links = host.Links.map(normalizeDockerLink);
   }
 
-  preservePortBindings(container, config, host, isContainerNetwork, savedPorts);
+  preservePortBindings(container, config, host, isContainerNetwork);
   preserveVolumeMounts(container, host);
 
   const endpoints = specialNetworkMode
@@ -302,6 +390,15 @@ export function replacementConfig(
           .filter(([name]) => name !== 'host' && name !== 'none')
           .map(([name, value]) => [name, networkEndpoint(container, value)]),
       );
+  if (legacyMac) {
+    const endpointKeys = Object.keys(endpoints);
+    if (endpointKeys.length === 1 && !endpoints[endpointKeys[0]].MacAddress) {
+      endpoints[endpointKeys[0]] = {
+        ...endpoints[endpointKeys[0]],
+        MacAddress: legacyMac,
+      };
+    }
+  }
   return {
     ...config,
     HostConfig: host,
