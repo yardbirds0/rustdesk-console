@@ -110,7 +110,7 @@ describe('DockerEngine API client and container replacement config', () => {
     );
   });
 
-  test('aligns HostConfig.NetworkMode with the initial network in /containers/create and connects extra networks afterward', async () => {
+  test('preserves HostConfig.NetworkMode as the primary network in /containers/create and connects extra networks afterward', async () => {
     const engine = await startMockDaemon((req, _body, res) => {
       res.setHeader('Content-Type', 'application/json');
       if (req.url?.startsWith('/containers/create')) {
@@ -135,10 +135,10 @@ describe('DockerEngine API client and container replacement config', () => {
     expect(requests).toHaveLength(2);
     expect(requests[0].url).toBe('/containers/create?name=console-backend');
     expect(requests[0].body).toMatchObject({
-      HostConfig: { NetworkMode: 'proj_default' },
+      HostConfig: { NetworkMode: 'proj_rustdesk' },
       NetworkingConfig: {
         EndpointsConfig: {
-          proj_default: { Aliases: ['rustdesk-console'] },
+          proj_rustdesk: { Aliases: ['rustdesk-console'] },
         },
       },
     });
@@ -150,8 +150,8 @@ describe('DockerEngine API client and container replacement config', () => {
           }
         ).NetworkingConfig.EndpointsConfig,
       ),
-    ).toEqual(['proj_default']);
-    expect(requests[1].url).toBe('/networks/proj_rustdesk/connect');
+    ).toEqual(['proj_rustdesk']);
+    expect(requests[1].url).toBe('/networks/proj_default/connect');
     expect(requests[1].body).toEqual({
       Container: 'new-container-id',
       EndpointConfig: { Aliases: ['rustdesk-console'] },

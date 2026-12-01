@@ -21,8 +21,9 @@ in the shipped `docker-compose.yml`).
 
 When `/var/run/docker.sock` is **not** mounted, `rustdesk-console` runs without
 the updater daemon, shows version checks and release notes normally, and uses
-manual `docker compose pull && docker compose up -d` updates without errors or
-container restarts.
+manual `docker compose pull && docker compose up -d` updates (which still
+recreate affected containers when images change, as expected for manual Docker
+Compose updates).
 
 When `/var/run/docker.sock` **is** mounted:
 
@@ -70,13 +71,23 @@ Earlier `1.12.x` Compose deployments ran a third `updater` container executing
 been retired, migrate once manually before using one-click updates on this
 release:
 
-1. Replace `docker-compose.yml` with the latest version (removing the `updater`
+1. First confirm no legacy `1.12.x` update job is active or in
+   `recovery_required` (and no active maintenance fence remains in
+   `updater-maintenance/maintenance.json`). If a legacy job is unfinished,
+   complete or recover it using the existing `1.12.x` Compose deployment before
+   changing any Compose files, and keep the old `updater-state/` journal and
+   backups until the migrated deployment is verified healthy.
+2. Replace `docker-compose.yml` with the latest version (removing the `updater`
    service and legacy `updater-ipc:ro` / `updater-maintenance:ro` mounts, and
    adding `updater-state:/var/lib/rustdesk-console-updater` plus
    `/var/run/docker.sock:/var/run/docker.sock` on `rustdesk-console`).
-2. Delete `docker-compose.override.yml` and remove `CONSOLE_INSTALL_DIR` from
+3. Delete `docker-compose.override.yml` and remove `CONSOLE_INSTALL_DIR` from
    `.env`.
-3. Run `docker compose pull && docker compose up -d --remove-orphans`.
+4. Pull and recreate the Console services while removing the retired `updater`
+   container:
+   `docker compose pull rustdesk-console rustdesk-console-web && docker compose up -d --remove-orphans rustdesk-console rustdesk-console-web`
+   (if `COMPOSE_PROFILES=server` is enabled, scoping the command to the two
+   Console services avoids restarting `hbbs`/`hbbr`).
 
 ## Standard Linux installation
 
@@ -136,8 +147,11 @@ An unprovable recovery (or a graceful host reboot that stops the Docker worker
 while `rustdesk-console` is stopped during switching) remains in recovery mode
 with maintenance active. On Linux, run `sudo rustdesk-console-recover JOB_UUID`;
 on Docker, run the backend image with its `/data`, updater state volume
-(`/var/lib/rustdesk-console-updater`), and `/var/run/docker.sock` mounts plus
-`-e SYSTEM_UPDATE_STATE_DIR=/var/lib/rustdesk-console-updater/state --system-update-mode=recover --job-id=JOB_UUID`.
+(`/var/lib/rustdesk-console-updater`), and Docker socket mounts plus
+`-e SYSTEM_UPDATE_STATE_DIR=/var/lib/rustdesk-console-updater/state --system-update-mode=recover --job-id=JOB_UUID`
+(if the installation uses a custom Docker socket path instead of the default
+`/var/run/docker.sock`, mount that socket at its in-container path or pass
+`-e DOCKER_SOCKET=<in-container-socket-path>`).
 Do not start another job, delete locks, clear maintenance or replace data to hide
 an unresolved state.
 

@@ -1001,8 +1001,8 @@ describe('DockerDeployment end-to-end discovery, ACR update, and rollback', () =
       expect.arrayContaining(['DATABASE_UNSUPPORTED', 'STATE_NOT_ISOLATED']),
     );
 
-    // Overlapping stateDir inside dataDir must NEVER write installation-id.json or mysql.password into dataDir.
-    const nestedStateDir = join(dataDir, 'nested-updater-state');
+    // Overlapping stateDir inside dataDir (including dot-prefixed `..updater`) must NEVER write installation-id.json or mysql.password into dataDir.
+    const nestedStateDir = join(dataDir, '..updater-state');
     backend.Config.Env = [
       `PORT=${appPort}`,
       `DATA_DIR=${dataDir}`,
@@ -1027,6 +1027,20 @@ describe('DockerDeployment end-to-end discovery, ACR update, and rollback', () =
     await expect(
       fs.stat(join(nestedStateDir, 'mysql.password')),
     ).rejects.toMatchObject({ code: 'ENOENT' });
+
+    // Compose-labeled backend must NEVER fall back to a web container belonging to a different Compose project on a shared network.
+    const originalWebProject =
+      webContainer.Config.Labels?.['com.docker.compose.project'];
+    webContainer.Config.Labels = {
+      ...(webContainer.Config.Labels ?? {}),
+      'com.docker.compose.project': 'other-stack',
+    };
+    const crossProject = await discoverDockerInstallation();
+    expect(crossProject.discoveryBlockers.map((b) => b.code)).toContain(
+      'DEPLOYMENT_WEB_NOT_FOUND',
+    );
+    webContainer.Config.Labels['com.docker.compose.project'] =
+      originalWebProject!;
 
     // Worker container must inherit ExtraHosts / DNS settings from backend for host-MySQL / custom DNS.
     backend.Config.Env = [`PORT=${appPort}`, `DATA_DIR=${dataDir}`];

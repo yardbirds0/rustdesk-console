@@ -89,6 +89,7 @@ export class Planner {
         if (
           cmp > 0 ||
           (cmp === 0 &&
+            targets[component].manifest.releaseId <= 0 &&
             manifest.sourceCommit === targets[component].sourceCommit)
         )
           targets[component] = {

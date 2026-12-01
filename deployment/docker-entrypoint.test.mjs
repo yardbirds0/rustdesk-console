@@ -84,7 +84,7 @@ test(
     if touch "$SYSTEM_UPDATE_ROOT/state/forbidden" 2>/dev/null; then exit 1; fi
     if mv "$SYSTEM_UPDATE_ROOT" "$SYSTEM_UPDATE_ROOT.hijack" 2>/dev/null; then exit 1; fi
     if touch "$SYSTEM_UPDATE_ROOT/maintenance.json" 2>/dev/null; then exit 1; fi
-    test -z "${GITHUB_TOKEN:-}"
+    test -z "\${GITHUB_TOKEN:-}"
   `,
       ],
       {

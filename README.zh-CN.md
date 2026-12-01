@@ -478,7 +478,7 @@ docker compose up -d
 - Linux Docker 部署（`docker compose`、群晖 Container Manager、Portainer、FnOS 或 `docker run`，需在后端容器挂载 `/var/run/docker.sock` 与 `/var/lib/rustdesk-console-updater` 持久卷）
 - 标准 Linux + systemd 安装（`install-linux.sh`）
 
-其他部署（直接运行可执行文件、源码、Windows/macOS）需要手动更新，并在启动前执行数据库迁移。从早期 `1.12.x` 三容器 Compose（含独立 `updater` 服务）升级时，请先更新 `docker-compose.yml`、删除 `docker-compose.override.yml` 并执行一次 `docker compose pull && docker compose up -d --remove-orphans`。
+其他部署（直接运行可执行文件、源码、Windows/macOS）需要手动更新，并在启动前执行数据库迁移。从早期 `1.12.x` 三容器 Compose（含独立 `updater` 服务）升级时，请先确认旧版无未完成或 `recovery_required` 的更新任务（如有请先用旧部署完成恢复，并保留旧备份快照直到新部署验证稳定），再更新 `docker-compose.yml`、删除 `docker-compose.override.yml`，执行 `docker compose pull rustdesk-console rustdesk-console-web && docker compose up -d --remove-orphans rustdesk-console rustdesk-console-web`。
 
 ### 更新做了什么
 

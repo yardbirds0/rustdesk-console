@@ -704,8 +704,31 @@ export class DockerEngine {
           ([net]) => net !== 'host' && net !== 'none',
         );
 
+    let orderedEndpoints = allEndpoints;
     if (allEndpoints.length >= 1) {
-      const [firstNet, firstEndpoint] = allEndpoints[0];
+      let preferredName = existingMode;
+      if (
+        preferredName &&
+        !allEndpoints.some(([net]) => net === preferredName) &&
+        /^[a-f0-9]{12,64}$/i.test(preferredName)
+      ) {
+        const inspectedNet = await this.call<{ Name?: string }>(
+          'GET',
+          `/networks/${encodeURIComponent(preferredName)}`,
+        ).catch(() => null);
+        if (inspectedNet?.Name) preferredName = inspectedNet.Name;
+      }
+      const primaryIndex = preferredName
+        ? allEndpoints.findIndex(([net]) => net === preferredName)
+        : -1;
+      if (primaryIndex > 0) {
+        orderedEndpoints = [
+          allEndpoints[primaryIndex],
+          ...allEndpoints.slice(0, primaryIndex),
+          ...allEndpoints.slice(primaryIndex + 1),
+        ];
+      }
+      const [firstNet, firstEndpoint] = orderedEndpoints[0];
       payload.HostConfig = {
         ...payload.HostConfig,
         NetworkMode: firstNet,
@@ -724,7 +747,7 @@ export class DockerEngine {
     );
 
     try {
-      for (const [extraNet, endpoint] of allEndpoints.slice(1)) {
+      for (const [extraNet, endpoint] of orderedEndpoints.slice(1)) {
         await this.call(
           'POST',
           `/networks/${encodeURIComponent(extraNet)}/connect`,

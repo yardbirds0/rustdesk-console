@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { promises as fs, readFileSync } from 'node:fs';
-import { isAbsolute, join, posix, relative, resolve } from 'node:path';
+import { isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
 import {
   Blocker,
   Component,
@@ -368,7 +368,12 @@ export async function findPairedWebContainer(
       inProject,
       'Multiple web containers were found in the same Compose project.',
     );
-    if (selected) return selected;
+    assert(
+      selected,
+      'DEPLOYMENT_WEB_NOT_FOUND',
+      'Could not locate the paired rustdesk-console-web container in this Compose project.',
+    );
+    return selected;
   }
 
   const backendNets = new Set(
@@ -404,17 +409,18 @@ export async function findPairedWebContainer(
 
 const ephemeralInstallationIds = new Map<string, string>();
 
+function isPathWithinOrEqual(parent: string, child: string): boolean {
+  const rel = relative(parent, child);
+  return (
+    rel === '' ||
+    (rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel))
+  );
+}
+
 function pathsOverlap(left: string, right: string): boolean {
   const a = resolve(left);
   const b = resolve(right);
-  const relAB = relative(a, b);
-  const relBA = relative(b, a);
-  return (
-    relAB === '' ||
-    (!relAB.startsWith('..') && !isAbsolute(relAB)) ||
-    relBA === '' ||
-    (!relBA.startsWith('..') && !isAbsolute(relBA))
-  );
+  return isPathWithinOrEqual(a, b) || isPathWithinOrEqual(b, a);
 }
 
 async function resolveFallbackInstallationId(
@@ -503,7 +509,8 @@ export async function discoverDockerInstallation(options?: {
       join(updateRoot, 'maintenance.json'),
   );
   const healthReader = options?.healthReader ?? readHealth;
-  const stateIsolated = !pathsOverlap(stateDir, dataDir);
+  const stateIsolated =
+    !pathsOverlap(stateDir, dataDir) && !pathsOverlap(maintenanceFile, dataDir);
 
   const engine = new DockerEngine(socketPath);
   const discoveryBlockers: Blocker[] = [];
@@ -1077,6 +1084,15 @@ export class DockerDeployment implements DeploymentAdapter {
       );
 
       const current = await this.engine.inspect(liveName);
+      const expectedOrigId =
+        component === 'backend' ? this.settings.backendId : this.settings.webId;
+      if (expectedOrigId) {
+        assert(
+          current.Id === expectedOrigId,
+          'CONFIGURATION_DRIFT',
+          `The ${component} container changed after the update plan was validated.`,
+        );
+      }
       const oldImage = await this.engine
         .image(current.Image)
         .catch(() => ({ Id: current.Image, Config: {} }));
@@ -1092,7 +1108,7 @@ export class DockerDeployment implements DeploymentAdapter {
         await this.engine.remove(prevName);
       }
       // Rename BEFORE detaching networks so `restoreDeployment` always finds `prevName`.
-      await this.engine.rename(liveName, prevName);
+      await this.engine.rename(current.Id, prevName);
       await this.engine.detachNetworks(current);
       const createdId = await this.engine.create(liveName, createSpec);
       const created = await this.engine.inspect(createdId);
@@ -1397,24 +1413,27 @@ export class DockerDeployment implements DeploymentAdapter {
     }
 
     const hostMode = referenceBackend?.HostConfig?.NetworkMode === 'host';
+    const ensureWorkerNetworks = async (worker: DockerContainer) => {
+      if (hostMode) return;
+      const attached = worker.NetworkSettings?.Networks ?? {};
+      for (const [netName, endpoint] of Object.entries(endpoints)) {
+        if (!attached[netName]) {
+          await this.engine.call(
+            'POST',
+            `/networks/${encodeURIComponent(netName)}/connect`,
+            {
+              Container: worker.Id,
+              EndpointConfig: endpoint,
+            },
+          );
+        }
+      }
+    };
+
     const existing = await this.engine.find(name);
     if (existing) {
       if (!(await this.workerAlive(jobId))) {
-        if (!hostMode) {
-          const attached = existing.NetworkSettings?.Networks ?? {};
-          for (const [netName, endpoint] of Object.entries(endpoints)) {
-            if (!attached[netName]) {
-              await this.engine.call(
-                'POST',
-                `/networks/${encodeURIComponent(netName)}/connect`,
-                {
-                  Container: existing.Id,
-                  EndpointConfig: endpoint,
-                },
-              );
-            }
-          }
-        }
+        await ensureWorkerNetworks(existing);
         await this.engine.start(existing.Id);
       }
       return;
@@ -1577,7 +1596,8 @@ export class DockerDeployment implements DeploymentAdapter {
           this.installation.installationId
       ) {
         if (!raced.State.Running) {
-          await this.engine.start(raced.Id).catch(() => undefined);
+          await ensureWorkerNetworks(raced);
+          await this.engine.start(raced.Id);
         }
         return;
       }
@@ -1625,12 +1645,21 @@ export async function cleanupFinishedDockerWorkers(
       record.originalInstallation.docker
     ) {
       const planPrefix = record.plan.view.planId.slice(0, 12);
-      for (const base of [
-        record.originalInstallation.docker.backendName,
-        record.originalInstallation.docker.webName,
-      ]) {
+      for (const [base, expectedOrigId] of [
+        [
+          record.originalInstallation.docker.backendName,
+          record.originalInstallation.docker.backendId,
+        ],
+        [
+          record.originalInstallation.docker.webName,
+          record.originalInstallation.docker.webId,
+        ],
+      ] as const) {
         const prev = await engine.find(`${base}-previous-${planPrefix}`);
         if (prev) {
+          if (expectedOrigId && prev.Id !== expectedOrigId) {
+            continue;
+          }
           if (!prev.State.Running) {
             const removed = await engine
               .remove(prev.Id)
