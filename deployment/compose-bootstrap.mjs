@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { promises as fs, readFileSync } from 'node:fs';
-import { createServer } from 'node:http';
+import { createServer, request as httpRequest } from 'node:http';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -21,6 +21,119 @@ const LEGACY_RECOVERY_BLOCKER = {
   message:
     'A legacy Compose update requires recovery with the original release image before handing over to the new updater daemon.',
 };
+
+export function legacyWorkerContainerName(record) {
+  const projectName = record?.originalInstallation?.compose?.projectName;
+  const jobId = record?.view?.jobId;
+  if (
+    typeof projectName !== 'string' ||
+    !projectName.trim() ||
+    typeof jobId !== 'string' ||
+    !UUID.test(jobId)
+  ) {
+    return null;
+  }
+  return `${projectName}-update-${jobId}`;
+}
+
+export function buildLegacyRecoveryCommand(record, context) {
+  const compose = record?.originalInstallation?.compose;
+  const jobId = record?.view?.jobId || '<JOB_UUID>';
+  const workerImage =
+    typeof compose?.workerImage === 'string' && compose.workerImage.trim()
+      ? compose.workerImage.trim()
+      : '<original-1.12-image>';
+  const projectDir =
+    typeof compose?.projectDirectory === 'string' &&
+    compose.projectDirectory.trim()
+      ? compose.projectDirectory.trim()
+      : context?.composeRoot || '${CONSOLE_INSTALL_DIR}';
+  const installFile =
+    context?.installationFile ||
+    join(
+      record?.originalInstallation?.stateDir || `${projectDir}/updater-state`,
+      'installation.json',
+    );
+  return `docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v ${projectDir}:${projectDir} -e SYSTEM_UPDATE_INSTALLATION=${installFile} ${workerImage} --system-update-mode=recover --job-id=${jobId}`;
+}
+
+export function buildLegacyRecoveryBlocker(record, context, stalled = false) {
+  if (!record?.view?.jobId) return LEGACY_RECOVERY_BLOCKER;
+  const cmd = buildLegacyRecoveryCommand(record, context);
+  return {
+    code: 'RECOVERY_REQUIRED',
+    message: stalled
+      ? `A legacy Compose update (job ${record.view.jobId}) appears stalled because its 1.12 worker is no longer running. Recover it with the original release image: ${cmd}`
+      : `A legacy Compose update (job ${record.view.jobId}) requires recovery before handover. Run: ${cmd}`,
+  };
+}
+
+function dockerSocketRequest(socketPath, method, path) {
+  return new Promise((resolveReq, rejectReq) => {
+    const isHttpLoopback = /^http:\/\/127\.0\.0\.1:\d+$/.test(socketPath);
+    const options = isHttpLoopback
+      ? (() => {
+          const url = new URL(path, socketPath);
+          return {
+            hostname: url.hostname,
+            port: Number(url.port),
+            path: url.pathname + url.search,
+            method,
+            timeout: 5_000,
+          };
+        })()
+      : { socketPath, path, method, timeout: 5_000 };
+    const req = httpRequest(options, (res) => {
+      const chunks = [];
+      res.on('data', (chunk) => chunks.push(chunk));
+      res.on('end', () => {
+        const text = Buffer.concat(chunks).toString('utf8');
+        let body = null;
+        if (text.trim()) {
+          try {
+            body = JSON.parse(text);
+          } catch {
+            body = text;
+          }
+        }
+        resolveReq({ status: res.statusCode ?? 500, body });
+      });
+    });
+    req.on('timeout', () => req.destroy(new Error('timeout')));
+    req.on('error', rejectReq);
+    req.end();
+  });
+}
+
+async function defaultInspectLegacyWorker(socketPath, name) {
+  try {
+    const res = await dockerSocketRequest(
+      socketPath,
+      'GET',
+      `/containers/${encodeURIComponent(name)}/json`,
+    );
+    if (res.status === 404) return { status: 'missing', container: null };
+    if (res.status >= 200 && res.status < 300 && res.body) {
+      return { status: 'found', container: res.body };
+    }
+    return { status: 'unavailable', container: null };
+  } catch {
+    return { status: 'unavailable', container: null };
+  }
+}
+
+async function defaultStartLegacyWorker(socketPath, id) {
+  try {
+    const res = await dockerSocketRequest(
+      socketPath,
+      'POST',
+      `/containers/${encodeURIComponent(id)}/start`,
+    );
+    return res.status >= 200 && res.status < 400;
+  } catch {
+    return false;
+  }
+}
 
 export function readBuildMetadata(
   metadataPath = fileURLToPath(
@@ -192,7 +305,13 @@ function resolveSocketGid(options = {}) {
   return Number(raw);
 }
 
-async function dispatchCompatOperation(parsed, context, build, send) {
+async function dispatchCompatOperation(
+  parsed,
+  context,
+  build,
+  send,
+  getStandbyBlocker,
+) {
   switch (parsed?.operation) {
     case 'health': {
       const current = await loadCurrentJob(context.stateDir);
@@ -240,9 +359,10 @@ async function dispatchCompatOperation(parsed, context, build, send) {
         current && !TERMINAL_STATUSES.has(current.view?.status)
           ? current.view.jobId
           : null;
-      const blocker =
-        current?.view?.status === 'recovery_required'
-          ? LEGACY_RECOVERY_BLOCKER
+      const blocker = getStandbyBlocker
+        ? getStandbyBlocker(current, context)
+        : current?.view?.status === 'recovery_required'
+          ? buildLegacyRecoveryBlocker(current, context, false)
           : HANDOVER_BLOCKER;
       send(200, {
         protocolVersion: 1,
@@ -260,9 +380,10 @@ async function dispatchCompatOperation(parsed, context, build, send) {
     case 'plans':
     case 'jobs': {
       const current = await loadCurrentJob(context.stateDir);
-      const blocker =
-        current?.view?.status === 'recovery_required'
-          ? LEGACY_RECOVERY_BLOCKER
+      const blocker = getStandbyBlocker
+        ? getStandbyBlocker(current, context)
+        : current?.view?.status === 'recovery_required'
+          ? buildLegacyRecoveryBlocker(current, context, false)
           : HANDOVER_BLOCKER;
       send(409, blocker);
       return;
@@ -341,7 +462,13 @@ export async function startLegacyCompatServer(options = {}) {
           ...options,
           fallbackInstallationId,
         });
-        await dispatchCompatOperation(parsed, context, build, send);
+        await dispatchCompatOperation(
+          parsed,
+          context,
+          build,
+          send,
+          options.getStandbyBlocker,
+        );
       } catch {
         send(400, {
           code: 'INVALID_REQUEST',
@@ -454,10 +581,8 @@ export function buildDockerDaemonEnv(
   env.SYSTEM_UPDATE_SOCKET = env.SYSTEM_UPDATE_SOCKET || context.socketPath;
   env.SYSTEM_UPDATE_MAINTENANCE_FILE =
     env.SYSTEM_UPDATE_MAINTENANCE_FILE || context.maintenanceFile;
-  if (!env.SYSTEM_UPDATE_SOCKET_UID?.trim()) {
-    env.SYSTEM_UPDATE_SOCKET_GID =
-      env.SYSTEM_UPDATE_SOCKET_GID?.trim() || String(gid);
-  }
+  env.SYSTEM_UPDATE_SOCKET_GID =
+    env.SYSTEM_UPDATE_SOCKET_GID?.trim() || String(gid);
   return env;
 }
 
@@ -524,6 +649,21 @@ export async function runComposeBootstrap(options = {}) {
   signalSource.once('SIGINT', onInt);
 
   try {
+    const dockerSocket =
+      options.dockerSocket ?? process.env.DOCKER_SOCKET ?? '/var/run/docker.sock';
+    const inspectWorker =
+      options.inspectWorker ??
+      ((name) => defaultInspectLegacyWorker(dockerSocket, name));
+    const startWorker =
+      options.startWorker ??
+      ((id) => defaultStartLegacyWorker(dockerSocket, id));
+    const maxLegacyWorkerRestarts = options.maxLegacyWorkerRestarts ?? 3;
+    const legacyWorkerGraceMs = options.legacyWorkerGraceMs ?? 15_000;
+    const standbyStartedAt = Date.now();
+    let restartAttempts = 0;
+    let legacyWorkerStalled = false;
+    let stalledLogged = false;
+
     const initialState = await inspectLegacyJobs(context.stateDir);
     const shouldStayInStandby = (state) =>
       state.status === 'unreadable' || isPendingLegacyComposeJob(state.current);
@@ -533,15 +673,76 @@ export async function runComposeBootstrap(options = {}) {
         socketPath: context.socketPath,
         stateDir: context.stateDir,
         installationFile: context.installationFile,
+        getStandbyBlocker: (current, ctx) => {
+          if (current?.view?.status === 'recovery_required') {
+            return buildLegacyRecoveryBlocker(current, ctx, false);
+          }
+          if (legacyWorkerStalled && current) {
+            return buildLegacyRecoveryBlocker(current, ctx, true);
+          }
+          return HANDOVER_BLOCKER;
+        },
       });
       log(
         initialState.status === 'unreadable'
           ? 'Legacy Compose updater standby active; waiting for unreadable job state to become readable.'
-          : 'Legacy Compose updater handover standby active; waiting for active legacy job to finish.',
+          : initialState.current?.view?.status === 'recovery_required'
+            ? buildLegacyRecoveryBlocker(initialState.current, context, false)
+                .message
+            : 'Legacy Compose updater handover standby active; waiting for active legacy job to finish.',
       );
       while (!stopRequested) {
         const currentState = await inspectLegacyJobs(context.stateDir);
         if (!shouldStayInStandby(currentState)) break;
+        const activeRecord = currentState.current;
+        if (
+          activeRecord &&
+          isPendingLegacyComposeJob(activeRecord) &&
+          activeRecord.view.status !== 'recovery_required'
+        ) {
+          const workerName = legacyWorkerContainerName(activeRecord);
+          if (workerName) {
+            const probe = await inspectWorker(workerName);
+            if (probe.status === 'found' && probe.container) {
+              if (probe.container.State?.Running) {
+                legacyWorkerStalled = false;
+              } else {
+                const labels = probe.container.Config?.Labels ?? {};
+                const ownsWorker =
+                  labels['io.rustdesk-console.update-job'] ===
+                    activeRecord.view.jobId &&
+                  (!activeRecord.originalInstallation?.installationId ||
+                    labels['io.rustdesk-console.installation'] ===
+                      activeRecord.originalInstallation.installationId);
+                if (
+                  ownsWorker &&
+                  restartAttempts < maxLegacyWorkerRestarts
+                ) {
+                  restartAttempts += 1;
+                  const started = await startWorker(probe.container.Id);
+                  if (started) {
+                    log(
+                      `Restarted stopped legacy 1.12 worker ${workerName} (attempt ${restartAttempts}/${maxLegacyWorkerRestarts}).`,
+                    );
+                  } else if (restartAttempts >= maxLegacyWorkerRestarts) {
+                    legacyWorkerStalled = true;
+                  }
+                } else {
+                  legacyWorkerStalled = true;
+                }
+              }
+            } else if (
+              probe.status === 'missing' &&
+              Date.now() - standbyStartedAt >= legacyWorkerGraceMs
+            ) {
+              legacyWorkerStalled = true;
+            }
+          }
+          if (legacyWorkerStalled && !stalledLogged) {
+            stalledLogged = true;
+            log(buildLegacyRecoveryBlocker(activeRecord, context, true).message);
+          }
+        }
         await new Promise((resolveWait) => {
           const timer = setTimeout(() => {
             if (wakeWaiter === onWake) wakeWaiter = null;
