@@ -191,7 +191,7 @@ export class SqliteBackupAdapter implements BackupAdapter {
     await this.driver.backup(path, backup);
     const backupInfo = await fs.stat(backup);
     assert(
-      info.size === 0 || backupInfo.size >= 4096,
+      info.size === 0 || backupInfo.size > 0,
       'SQLITE_INTEGRITY_FAILED',
       'The SQLite backup produced an incomplete database file.',
     );

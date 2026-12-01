@@ -184,5 +184,32 @@ describe('native SQLite online backup, hbbs/hbbr exclusion, and incomplete backu
         servicesStopped: true,
       }),
     ).rejects.toMatchObject({ code: 'SQLITE_INTEGRITY_FAILED' });
+
+    // Valid 512-byte-page databases (< 4096 bytes) must still succeed.
+    const smallDbPath = join(dataDir, 'small-512.sqlite');
+    await runSql(
+      smallDbPath,
+      'PRAGMA page_size=512; CREATE TABLE s(x INTEGER); INSERT INTO s VALUES (1);',
+    );
+    expect((await fs.stat(smallDbPath)).size).toBeLessThan(4096);
+    const smallJobId = randomUUID();
+    const smallAdapter = new SqliteBackupAdapter();
+    const smallSnap = await smallAdapter.backup({
+      jobId: smallJobId,
+      database: { kind: 'sqlite', path: smallDbPath },
+      dataDir,
+      backupDir: join(stateDir, 'backups', smallJobId),
+      servicesStopped: true,
+    });
+    await smallAdapter.validate(
+      {
+        jobId: smallJobId,
+        database: { kind: 'sqlite', path: smallDbPath },
+        dataDir,
+        backupDir: join(stateDir, 'backups', smallJobId),
+        servicesStopped: true,
+      },
+      smallSnap,
+    );
   });
 });
