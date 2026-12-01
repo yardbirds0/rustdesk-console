@@ -10,11 +10,18 @@ import { terminal, UUID } from './store';
 import { readBuildInfo } from './build-info';
 export class UpdateControl {
   private pending: Promise<unknown> = Promise.resolve();
+  private currentPlanner: Planner;
   constructor(
     readonly planner: Planner,
     private readonly reload: () => Promise<Planner> = () =>
       Promise.resolve(planner),
-  ) {}
+  ) {
+    this.currentPlanner = planner;
+  }
+  private async refreshPlanner(): Promise<Planner> {
+    this.currentPlanner = await this.reload();
+    return this.currentPlanner;
+  }
   private serialized<T>(operation: () => Promise<T>): Promise<T> {
     const result = this.pending.then(operation, operation);
     this.pending = result.catch(() => undefined);
@@ -25,7 +32,7 @@ export class UpdateControl {
     actorId: string,
   ): Promise<CreateJobResponse> {
     return this.serialized(async () => {
-      const planner = await this.reload();
+      const planner = await this.refreshPlanner();
       assert(
         body &&
           Object.keys(body).sort().join(',') ===
@@ -106,7 +113,7 @@ export class UpdateControl {
   }
   async reconcile(): Promise<void> {
     await this.serialized(async () => {
-      const planner = await this.reload();
+      const planner = await this.refreshPlanner();
       const record = await planner.store.current();
       if (
         !record ||
@@ -137,33 +144,37 @@ export class UpdateControl {
       'INVALID_REQUEST',
       'The updater request is invalid.',
     );
-    const planner = await this.reload();
     switch (request.operation) {
       case 'health':
         return {
           protocolVersion: 1,
-          installationId: planner.installation.installationId,
-          activeJobId: (await planner.store.current())?.view.jobId ?? null,
+          installationId: this.currentPlanner.installation.installationId,
+          activeJobId:
+            (await this.currentPlanner.store.current())?.view.jobId ?? null,
           ...readBuildInfo(),
         };
-      case 'capabilities':
+      case 'capabilities': {
+        const planner = await this.refreshPlanner();
         return planner.capabilities();
-      case 'plans':
+      }
+      case 'plans': {
         assert(
           Object.keys(request.body).length === 0,
           'INVALID_REQUEST',
           'Plans do not accept targets.',
         );
+        const planner = await this.refreshPlanner();
         return planner.create();
+      }
       case 'jobs':
         return this.accept(
           request.body as unknown as CreateJobRequest,
           request.actorId ?? '',
         );
       case 'current': {
-        const job = await planner.store.current();
+        const job = await this.currentPlanner.store.current();
         return {
-          installationId: planner.installation.installationId,
+          installationId: this.currentPlanner.installation.installationId,
           job: job?.view ?? null,
         };
       }
@@ -173,7 +184,7 @@ export class UpdateControl {
           'INVALID_REQUEST',
           'The task identifier is required.',
         );
-        return (await planner.store.job(request.body.id)).view;
+        return (await this.currentPlanner.store.job(request.body.id)).view;
       default:
         assert(
           false,
@@ -183,15 +194,30 @@ export class UpdateControl {
     }
   }
   async listen(socketPath: string): Promise<Server> {
-    const gid = Number(process.env.SYSTEM_UPDATE_SOCKET_GID);
-    assert(
-      Number.isSafeInteger(gid) && gid > 0,
-      'IPC_GROUP_MISSING',
-      'The managed application group must be configured for the private updater socket.',
-    );
-    await fs.mkdir(dirname(socketPath), { recursive: true, mode: 0o750 });
-    await fs.chown(dirname(socketPath), 0, gid);
-    await fs.chmod(dirname(socketPath), 0o750);
+    const socketUidRaw = process.env.SYSTEM_UPDATE_SOCKET_UID;
+    const useUidMode =
+      socketUidRaw !== undefined && socketUidRaw.trim().length > 0;
+    const uid = useUidMode ? Number(socketUidRaw) : 0;
+    const gid = useUidMode ? 0 : Number(process.env.SYSTEM_UPDATE_SOCKET_GID);
+    if (useUidMode) {
+      assert(
+        Number.isSafeInteger(uid) && uid > 0,
+        'IPC_USER_MISSING',
+        'The managed application user must be configured for the private updater socket.',
+      );
+      await fs.mkdir(dirname(socketPath), { recursive: true, mode: 0o755 });
+      await fs.chown(dirname(socketPath), 0, 0);
+      await fs.chmod(dirname(socketPath), 0o755);
+    } else {
+      assert(
+        Number.isSafeInteger(gid) && gid > 0,
+        'IPC_GROUP_MISSING',
+        'The managed application group must be configured for the private updater socket.',
+      );
+      await fs.mkdir(dirname(socketPath), { recursive: true, mode: 0o750 });
+      await fs.chown(dirname(socketPath), 0, gid);
+      await fs.chmod(dirname(socketPath), 0o750);
+    }
     try {
       await fs.unlink(socketPath);
     } catch (error: unknown) {
@@ -234,8 +260,13 @@ export class UpdateControl {
       server.once('error', reject);
       server.listen(socketPath, resolve);
     });
-    await fs.chown(socketPath, 0, gid);
-    await fs.chmod(socketPath, 0o660);
+    if (useUidMode) {
+      await fs.chown(socketPath, uid, 0);
+      await fs.chmod(socketPath, 0o600);
+    } else {
+      await fs.chown(socketPath, 0, gid);
+      await fs.chmod(socketPath, 0o660);
+    }
     return server;
   }
 }

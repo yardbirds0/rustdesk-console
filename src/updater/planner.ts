@@ -82,7 +82,15 @@ export class Planner {
       }
       try {
         const manifest = result.value;
-        if (compareVersions(manifest.version, targets[component].version) > 0)
+        const cmp = compareVersions(
+          manifest.version,
+          targets[component].version,
+        );
+        if (
+          cmp > 0 ||
+          (cmp === 0 &&
+            manifest.sourceCommit === targets[component].sourceCommit)
+        )
           targets[component] = {
             version: manifest.version,
             sourceCommit: manifest.sourceCommit,
@@ -95,6 +103,12 @@ export class Planner {
                 : 'archive',
             ),
           };
+        else if (targets[component].manifest.releaseId <= 0)
+          blockers.push({
+            code: 'INSTALLATION_VERSION_UNSUPPORTED',
+            message:
+              'The installed component version could not be matched to an official release.',
+          });
       } catch (error: unknown) {
         blockers.push(safeError(error).blocker());
       }

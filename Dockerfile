@@ -20,10 +20,10 @@ FROM node:24-alpine AS production
 
 WORKDIR /app
 
-# The same immutable image runs the API, updater and independent job worker.
-# No tools are downloaded while an update is in progress.
-RUN apk add --no-cache docker-cli docker-cli-compose mariadb-client \
-    mariadb-connector-c util-linux ca-certificates tar su-exec iproute2
+# The same immutable image runs the API, in-container updater daemon, and
+# on-demand update job worker without requiring host Docker CLI binaries.
+RUN apk add --no-cache mariadb-client mariadb-connector-c \
+    util-linux ca-certificates tar su-exec iproute2
 
 # Copy package files
 COPY package*.json ./
@@ -33,7 +33,6 @@ RUN npm ci --omit=dev
 
 # Copy built application from builder stage
 COPY --from=builder /app/dist ./dist
-COPY deployment/compose-bootstrap.mjs ./deployment/compose-bootstrap.mjs
 COPY deployment/docker-entrypoint.sh /usr/local/bin/console-entrypoint
 RUN chmod 755 /usr/local/bin/console-entrypoint
 COPY network/tcp-observation.js ./network/

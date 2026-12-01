@@ -34,6 +34,7 @@ export async function assertProtectedStateDir(stateDir: string): Promise<void> {
     );
   }
 }
+
 export const installationPath = () =>
   process.env.SYSTEM_UPDATE_INSTALLATION ??
   '/etc/rustdesk-console/installation.json';
@@ -168,39 +169,16 @@ export function validateInstallation(installation: Installation): void {
         'The release executable path is invalid.',
       );
   } else {
-    const compose = installation.compose;
+    const docker = installation.docker;
     assert(
-      compose &&
-        /^[a-z0-9][a-z0-9_-]*$/.test(compose.projectName) &&
-        isAbsolute(compose.projectDirectory) &&
-        compose.files.length > 0 &&
-        compose.files.includes(compose.overrideFile),
-      'COMPOSE_LAYOUT_UNSUPPORTED',
-      'The official Compose installation record is incomplete.',
-    );
-    for (const path of [...compose.files, ...Object.keys(compose.configFiles)])
-      assert(
-        isAbsolute(path) && !path.includes('\0'),
-        'COMPOSE_LAYOUT_UNSUPPORTED',
-        'Compose paths must be absolute host paths.',
-      );
-    for (const service of Object.values(compose.services))
-      assert(
-        /^[a-z0-9][a-z0-9_-]*$/.test(service),
-        'COMPOSE_LAYOUT_UNSUPPORTED',
-        'The recorded Compose service is invalid.',
-      );
-    assert(
-      compose.workerMounts.length > 0 &&
-        compose.workerMounts.every(
-          (mount) =>
-            isAbsolute(mount.source) &&
-            mount.source === mount.target &&
-            mount.source !== '/' &&
-            !mount.source.includes(','),
-        ),
-      'COMPOSE_PATH_UNRESOLVED',
-      'Worker mounts must use verified identical host paths.',
+      docker &&
+        typeof docker.socketPath === 'string' &&
+        docker.socketPath.length > 0 &&
+        !docker.socketPath.includes('\0') &&
+        /^[A-Za-z0-9][A-Za-z0-9_.-]*$/.test(docker.backendName) &&
+        /^[A-Za-z0-9][A-Za-z0-9_.-]*$/.test(docker.webName),
+      'DOCKER_LAYOUT_UNSUPPORTED',
+      'The Docker installation record is incomplete.',
     );
   }
 }

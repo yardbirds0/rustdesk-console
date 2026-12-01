@@ -2,11 +2,15 @@ import { join } from 'node:path';
 import * as installationModule from './installation';
 import * as io from './io';
 import * as backupModule from './backups';
-import { ComposeDeployment } from './adapters/compose';
+import { DockerDeployment } from './adapters/docker';
 import { updaterMain } from './entrypoint';
 import { testHarness } from '../../test/system-update/helpers';
 
-jest.mock('./adapters/compose', () => ({ ComposeDeployment: jest.fn() }));
+jest.mock('./adapters/docker', () => ({
+  DockerDeployment: jest.fn(),
+  discoverDockerInstallation: jest.fn(),
+  cleanupFinishedDockerWorkers: jest.fn(() => Promise.resolve()),
+}));
 
 describe('host recover command schedules the existing supervised worker', () => {
   let context: Awaited<ReturnType<typeof testHarness>>;
@@ -15,8 +19,8 @@ describe('host recover command schedules the existing supervised worker', () => 
   beforeEach(async () => {
     context = await testHarness();
     jest
-      .mocked(ComposeDeployment)
-      .mockReturnValue(context.deployment as unknown as ComposeDeployment);
+      .mocked(DockerDeployment)
+      .mockReturnValue(context.deployment as unknown as DockerDeployment);
     jest
       .spyOn(installationModule, 'loadInstallation')
       .mockResolvedValue(context.installation);
@@ -54,8 +58,9 @@ describe('host recover command schedules the existing supervised worker', () => 
     expect(io.acquireProcessLock).toHaveBeenCalledWith(
       join(context.installation.stateDir, 'execution.lock'),
     );
-    expect(jest.mocked(ComposeDeployment)).toHaveBeenLastCalledWith(
+    expect(jest.mocked(DockerDeployment)).toHaveBeenLastCalledWith(
       record.originalInstallation,
+      [],
     );
     expect(context.deployment.startWorker).toHaveBeenCalledWith(
       record.view.jobId,

@@ -23,6 +23,7 @@ jobs:
       - run: npm ci
       - run: npm test -- --runInBand
       - run: node --test network/*.test.mjs scripts/*.test.mjs
+      - run: python3 -m unittest discover -s deployment -p "test_*.py"
 
   server-profile:
     name: Native server profile integration
@@ -175,6 +176,74 @@ jobs:
         uses: docker/build-push-action@v7
         with:
           context: .
+          load: true
+          tags: databk/rustdesk-console:ci-test
           push: false
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      - name: Verify entrypoint privilege isolation and socket-optional startup
+        run: |
+          set -eu
+          docker run --rm --entrypoint node \
+            -v "$PWD/deployment:/tmp/deployment:ro" \
+            databk/rustdesk-console:ci-test \
+            --test /tmp/deployment/docker-entrypoint.test.mjs
+
+          DATA_NO_SOCK=$(mktemp -d)
+          DATA_WITH_SOCK=$(mktemp -d)
+          trap 'docker rm -f console-nosock console-withsock >/dev/null 2>&1 || true; docker volume rm console-ci-updater-state >/dev/null 2>&1 || true; sudo rm -rf "$DATA_NO_SOCK" "$DATA_WITH_SOCK"' EXIT
+
+          docker run -d --name console-nosock \
+            -e JWT_SECRET=ci-test-secret \
+            -e ADMIN_PASSWORD=ci-test-password \
+            -p 127.0.0.1:23001:3000 \
+            -v "$DATA_NO_SOCK:/data" \
+            databk/rustdesk-console:ci-test
+
+          docker run -d --name console-withsock \
+            -e JWT_SECRET=ci-test-secret \
+            -e ADMIN_PASSWORD=ci-test-password \
+            -e SERVER_MANAGEMENT_LOCAL=1 \
+            -p 127.0.0.1:23002:3000 \
+            -v "$DATA_WITH_SOCK:/data" \
+            -v console-ci-updater-state:/var/lib/rustdesk-console-updater \
+            -v /var/run/docker.sock:/var/run/docker.sock \
+            databk/rustdesk-console:ci-test
+
+          for port in 23001 23002; do
+            ok=0
+            for _ in $(seq 1 30); do
+              if curl -fsS "http://127.0.0.1:$port/api/system-update/health" >/dev/null 2>&1; then
+                ok=1
+                break
+              fi
+              sleep 1
+            done
+            if [ "$ok" != 1 ]; then
+              docker logs console-nosock || true
+              docker logs console-withsock || true
+              exit 1
+            fi
+          done
+
+          sock_ok=0
+          for _ in $(seq 1 30); do
+            if docker exec -u 1000 console-withsock node -e '
+              const http = require("node:http");
+              const req = http.request({ socketPath: "/run/rustdesk-console-updater/control.sock", method: "POST", path: "/" }, (res) => {
+                process.exit(res.statusCode === 200 ? 0 : 1);
+              });
+              req.on("error", () => process.exit(1));
+              req.end(JSON.stringify({ operation: "health", body: {} }));
+            ' >/dev/null 2>&1; then
+              sock_ok=1
+              break
+            fi
+            sleep 1
+          done
+          if [ "$sock_ok" != 1 ]; then
+            docker logs console-withsock || true
+            exit 1
+          fi
+          docker exec console-nosock sh -c 'test ! -e /run/rustdesk-console-updater/control.sock'

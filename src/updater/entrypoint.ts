@@ -9,13 +9,18 @@ import { acquireProcessLock, missing } from './io';
 import { terminal, UpdateStore, UUID } from './store';
 import { Planner } from './planner';
 import { OfficialCatalog } from './catalog';
-import { ComposeDeployment } from './adapters/compose';
+import {
+  cleanupFinishedDockerWorkers,
+  discoverDockerInstallation,
+  DockerDeployment,
+} from './adapters/docker';
+import { DockerEngine } from './adapters/docker-engine';
 import { LinuxDeployment } from './adapters/linux';
 import { createBackupAdapter } from './backups';
 import { UpdateControl } from './control';
 import { UpdateWorker } from './worker';
 import { assert, safeError } from './errors';
-import { Installation } from './contracts';
+import { Blocker, Installation } from './contracts';
 
 async function assertProtectedJobFile(
   stateDir: string,
@@ -47,47 +52,160 @@ async function assertProtectedJobFile(
 function createPlanner(
   installation: Installation,
   store: UpdateStore,
+  discoveryBlockers: Blocker[] = [],
 ): Planner {
   return new Planner(
     installation,
     installation.deployment === 'managed-compose'
-      ? new ComposeDeployment(installation)
+      ? new DockerDeployment(installation, discoveryBlockers)
       : new LinuxDeployment(installation),
     createBackupAdapter(installation.database),
     new OfficialCatalog(),
     store,
   );
 }
+
+async function acquireProcessLockWithRetry(
+  lockPath: string,
+  retries = 10,
+  delayMs = 500,
+): Promise<() => Promise<void>> {
+  let lastError: unknown;
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    try {
+      return await acquireProcessLock(lockPath);
+    } catch (error) {
+      lastError = error;
+      if (
+        safeError(error).code !== 'CONCURRENT_EXECUTION' ||
+        attempt === retries
+      ) {
+        throw error;
+      }
+      await new Promise((resolveSleep) => setTimeout(resolveSleep, delayMs));
+    }
+  }
+  throw lastError;
+}
+
 export async function updaterMain(mode: string): Promise<void> {
   assert(
-    ['updater', 'worker', 'recover'].includes(mode),
+    ['updater', 'docker-daemon', 'worker', 'recover'].includes(mode),
     'INVALID_MODE',
     'The updater mode is unsupported.',
   );
-  let installation = await loadInstallation();
-  await assertProtectedStateDir(installation.stateDir);
-  const store = new UpdateStore(installation.stateDir);
-  await store.initialize();
+
+  if (mode === 'docker-daemon') {
+    const initial = await discoverDockerInstallation();
+    await assertProtectedStateDir(initial.installation.stateDir);
+    const store = new UpdateStore(initial.installation.stateDir);
+    await store.initialize();
+    const releaseLock = await acquireProcessLockWithRetry(
+      join(initial.installation.stateDir, 'control.lock'),
+    );
+    const control = new UpdateControl(
+      createPlanner(initial.installation, store, initial.discoveryBlockers),
+      async () => {
+        const fresh = await discoverDockerInstallation();
+        await assertProtectedStateDir(fresh.installation.stateDir);
+        return createPlanner(
+          fresh.installation,
+          store,
+          fresh.discoveryBlockers,
+        );
+      },
+    );
+    const server = await control.listen(
+      process.env.SYSTEM_UPDATE_SOCKET ??
+        join(initial.installation.ipcDir, 'control.sock'),
+    );
+    const engine = new DockerEngine(
+      process.env.DOCKER_SOCKET ??
+        initial.installation.docker?.socketPath ??
+        '/var/run/docker.sock',
+    );
+    let reconciling = false;
+    const cleanedDockerJobs = new Set<string>();
+    const reconcile = async () => {
+      if (reconciling) return;
+      reconciling = true;
+      try {
+        await control.reconcile();
+        await cleanupFinishedDockerWorkers(
+          engine,
+          store,
+          initial.installation.installationId,
+          cleanedDockerJobs,
+        );
+      } catch (error) {
+        process.stderr.write(`${safeError(error).code}\n`);
+      } finally {
+        reconciling = false;
+      }
+    };
+    await reconcile();
+    const timer = setInterval(() => void reconcile(), 10_000);
+    const shutdown = () => {
+      clearInterval(timer);
+      server.close(() => {
+        void releaseLock().finally(() => process.exit(0));
+      });
+    };
+    process.once('SIGTERM', shutdown);
+    process.once('SIGINT', shutdown);
+    return;
+  }
+
   const jobId = process.argv
     .find((value) => value.startsWith('--job-id='))
     ?.slice('--job-id='.length);
-  if (mode !== 'updater') {
+
+  let installation: Installation;
+  let store: UpdateStore;
+
+  if (mode !== 'updater' && process.env.SYSTEM_UPDATE_STATE_DIR) {
     assert(
       jobId && UUID.test(jobId),
       'INVALID_ID',
       'A valid update task identifier is required.',
     );
-    await assertProtectedJobFile(installation.stateDir, jobId);
+    const stateDir = resolve(process.env.SYSTEM_UPDATE_STATE_DIR);
+    await assertProtectedStateDir(stateDir);
+    store = new UpdateStore(stateDir);
+    await store.initialize();
+    await assertProtectedJobFile(stateDir, jobId);
     const record = await store.job(jobId);
     validateInstallation(record.originalInstallation);
     assert(
-      resolve(record.originalInstallation.stateDir) ===
-        resolve(installation.stateDir),
+      resolve(record.originalInstallation.stateDir) === stateDir,
       'INSTALLATION_INVALID',
-      'The persisted update job state directory does not match the host installation.',
+      'The persisted update job state directory does not match this worker.',
     );
     installation = record.originalInstallation;
+  } else {
+    installation = await loadInstallation();
+    await assertProtectedStateDir(installation.stateDir);
+    store = new UpdateStore(installation.stateDir);
+    await store.initialize();
+    if (mode !== 'updater') {
+      assert(
+        jobId && UUID.test(jobId),
+        'INVALID_ID',
+        'A valid update task identifier is required.',
+      );
+      await assertProtectedJobFile(installation.stateDir, jobId);
+      const record = await store.job(jobId);
+      validateInstallation(record.originalInstallation);
+      assert(
+        resolve(record.originalInstallation.stateDir) ===
+          resolve(installation.stateDir),
+        'INSTALLATION_INVALID',
+        'The persisted update job state directory does not match the host installation.',
+      );
+      installation = record.originalInstallation;
+    }
   }
+
   const releaseLock = await acquireProcessLock(
     join(
       installation.stateDir,
@@ -117,7 +235,6 @@ export async function updaterMain(mode: string): Promise<void> {
     } finally {
       await releaseLock();
     }
-    // 只持久化同一任务的恢复请求，再交给独立 supervisor；CLI 退出不终止恢复。
     if (shouldStartWorker) {
       await deployment.startWorker(jobId!);
     }
