@@ -88,22 +88,22 @@ Connection · File transfer · Security alarm · Console operation logging
 
 ### Docker (Recommended)
 
-Download [`docker-compose.yml`](docker-compose.yml), [`docker-compose.override.yml`](docker-compose.override.yml) and [`.env.example`](.env.example) into a dedicated directory on the Linux Docker host. Create a protected configuration file:
+Download [`docker-compose.yml`](docker-compose.yml) and [`.env.example`](.env.example) into a directory on the Linux Docker host. Create a protected configuration file:
 
 ```bash
 cp .env.example .env
 chmod 600 .env
 ```
 
-In `.env`, set a unique `JWT_SECRET`, your initial `ADMIN_PASSWORD`, and `CONSOLE_INSTALL_DIR` to this directory's actual absolute host path. Then start the standard deployment:
+In `.env`, set a unique `JWT_SECRET` and your initial `ADMIN_PASSWORD`. Then start the deployment:
 
 ```bash
 docker compose up -d
 ```
 
-The frontend is accessible at `http://localhost:21114`. The updater is included and starts by default. Administrators initiate coordinated backend/frontend updates from **Update system**; only compatible official stable releases with complete manifests are eligible. Startup does not initiate an upgrade. To also run the RustDesk server (hbbs/hbbr) beside the Console, set `COMPOSE_PROFILES=server` in `.env`; see [Server management](docs/server-management.md).
+The frontend is accessible at `http://localhost:21114`. When `/var/run/docker.sock` is mounted (default in `docker-compose.yml`), administrators can trigger coordinated backend/frontend updates from **Update system**; removing the socket mount disables automatic container replacement while keeping version checks and release notes active. Startup never initiates an upgrade. To also run the RustDesk server (hbbs/hbbr) beside the Console, set `COMPOSE_PROFILES=server` in `.env`; see [Server management](docs/server-management.md).
 
-See [Managed system updates](docs/system-update.md) for SQLite/MySQL prerequisites, data protection, supported installations and recovery. The backend runs as UID/GID 1000. The override file is reserved for the updater's pinned image digests.
+See [Managed system updates](docs/system-update.md) for SQLite/MySQL prerequisites, data protection, supported installations and recovery. The backend API runs as UID/GID 1000.
 
 Log verbosity is controlled with `LOG_LEVEL` (default `log`); see [Logging](docs/logging.md).
 

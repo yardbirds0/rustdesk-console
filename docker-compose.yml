@@ -13,6 +13,7 @@ services:
       TRUSTED_PROXY: ${TRUSTED_PROXY:-true}
       DB_LOG: ${DB_LOG:-errors}
       DB_SLOW_QUERY_MS: ${DB_SLOW_QUERY_MS:-1000}
+      GITHUB_TOKEN: ${GITHUB_TOKEN:-}
 
       DB_HOST: ${DB_HOST:-localhost}
       DB_PORT: ${DB_PORT:-3306}
@@ -20,13 +21,14 @@ services:
       DB_PASSWORD: ${DB_PASSWORD:-}
       DB_DATABASE: ${DB_DATABASE:-rustdesk_console}
       SYSTEM_UPDATE_MYSQL_EXCLUSIVE_SCHEMA: ${SYSTEM_UPDATE_MYSQL_EXCLUSIVE_SCHEMA:-false}
-      SYSTEM_UPDATE_SOCKET: /run/rustdesk-console-updater/control.sock
-      SYSTEM_UPDATE_MAINTENANCE_FILE: /var/lib/rustdesk-console-maintenance/maintenance.json
 
     volumes:
       - ./data:/data
-      - ./updater-ipc:/run/rustdesk-console-updater:ro
-      - ./updater-maintenance:/var/lib/rustdesk-console-maintenance:ro
+      - updater-state:/var/lib/rustdesk-console-updater
+      # Optional: enables one-click system updates from the WebUI by spawning a
+      # short-lived helper container on demand. Remove this line if you prefer
+      # manual `docker compose pull && docker compose up -d` updates.
+      - /var/run/docker.sock:/var/run/docker.sock
     networks:
       - default
       - rustdesk
@@ -40,25 +42,6 @@ services:
     depends_on:
       - rustdesk-console
     restart: unless-stopped
-
-  updater:
-    image: databk/rustdesk-console:latest
-    restart: unless-stopped
-    command: ['node', '/app/deployment/compose-bootstrap.mjs']
-    environment:
-      SYSTEM_UPDATE_ROLE: updater
-      SYSTEM_UPDATE_INSTALLATION: ${CONSOLE_INSTALL_DIR:?Set absolute host project path in .env}/updater-state/installation.json
-      SYSTEM_UPDATE_SOCKET: ${CONSOLE_INSTALL_DIR:?Set absolute host project path in .env}/updater-ipc/control.sock
-      SYSTEM_UPDATE_MAINTENANCE_FILE: ${CONSOLE_INSTALL_DIR:?Set absolute host project path in .env}/updater-maintenance/maintenance.json
-      SYSTEM_UPDATE_COMPOSE_ROOT: ${CONSOLE_INSTALL_DIR:?Set absolute host project path in .env}
-      SYSTEM_UPDATE_SOCKET_GID: 1000
-      GITHUB_TOKEN: ${GITHUB_TOKEN:-}
-    volumes:
-      - /var/run/docker.sock:/var/run/docker.sock
-      - .:/install
-      - ${CONSOLE_INSTALL_DIR:?Set absolute host project path in .env}:${CONSOLE_INSTALL_DIR:?Set absolute host project path in .env}
-    healthcheck:
-      disable: true
 
   # Optional RustDesk server (hbbs/hbbr). Enable with COMPOSE_PROFILES=server
   # (or `docker compose --profile server up -d`) and set SERVER_MANAGEMENT_TOKEN
@@ -113,3 +96,6 @@ services:
 
 networks:
   rustdesk: {}
+
+volumes:
+  updater-state: {}
