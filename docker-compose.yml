@@ -13,7 +13,6 @@ services:
       TRUSTED_PROXY: ${TRUSTED_PROXY:-true}
       DB_LOG: ${DB_LOG:-errors}
       DB_SLOW_QUERY_MS: ${DB_SLOW_QUERY_MS:-1000}
-      GITHUB_TOKEN: ${GITHUB_TOKEN:-}
 
       DB_HOST: ${DB_HOST:-localhost}
       DB_PORT: ${DB_PORT:-3306}
@@ -21,14 +20,15 @@ services:
       DB_PASSWORD: ${DB_PASSWORD:-}
       DB_DATABASE: ${DB_DATABASE:-rustdesk_console}
       SYSTEM_UPDATE_MYSQL_EXCLUSIVE_SCHEMA: ${SYSTEM_UPDATE_MYSQL_EXCLUSIVE_SCHEMA:-false}
+      SYSTEM_UPDATE_SOCKET: /run/rustdesk-console-updater/control.sock
+      SYSTEM_UPDATE_MAINTENANCE_FILE: /var/lib/rustdesk-console-maintenance/maintenance.json
 
     volumes:
       - ./data:/data
-      - updater-state:/var/lib/rustdesk-console-updater
-      # Optional: enables one-click system updates from the WebUI by spawning a
-      # short-lived helper container on demand. Remove this line if you prefer
-      # manual `docker compose pull && docker compose up -d` updates.
-      - /var/run/docker.sock:/var/run/docker.sock
+      # Read-only IPC and maintenance fence volumes used when the optional
+      # `updater` profile is enabled. The API container never mounts docker.sock.
+      - updater-ipc:/run/rustdesk-console-updater:ro
+      - updater-maintenance:/var/lib/rustdesk-console-maintenance:ro
     networks:
       - default
       - rustdesk
@@ -42,6 +42,33 @@ services:
     depends_on:
       - rustdesk-console
     restart: unless-stopped
+
+  # Optional dedicated WebUI system updater (disabled by default). Enable with
+  # COMPOSE_PROFILES=updater (or `COMPOSE_PROFILES=server,updater` /
+  # `docker compose --profile updater up -d`). Because this container mounts
+  # /var/run/docker.sock, it holds host container management privileges; keep
+  # it disabled if you prefer manual `docker compose pull && up -d` updates.
+  updater:
+    image: databk/rustdesk-console:latest
+    profiles: [updater]
+    restart: unless-stopped
+    command: ['--system-update-mode=docker-daemon']
+    environment:
+      SYSTEM_UPDATE_ROLE: updater
+      SYSTEM_UPDATE_STATE_DIR: /var/lib/rustdesk-console-updater/state
+      SYSTEM_UPDATE_IPC_DIR: /run/rustdesk-console-updater
+      SYSTEM_UPDATE_MAINTENANCE_FILE: /var/lib/rustdesk-console-maintenance/maintenance.json
+      SYSTEM_UPDATE_SOCKET_GID: 1000
+      GITHUB_TOKEN: ${GITHUB_TOKEN:-}
+      SYSTEM_UPDATE_BACKUP_RETENTION: ${SYSTEM_UPDATE_BACKUP_RETENTION:-3}
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ./data:/data
+      - updater-state:/var/lib/rustdesk-console-updater
+      - updater-ipc:/run/rustdesk-console-updater
+      - updater-maintenance:/var/lib/rustdesk-console-maintenance
+    healthcheck:
+      disable: true
 
   # Optional RustDesk server (hbbs/hbbr). Enable with COMPOSE_PROFILES=server
   # (or `docker compose --profile server up -d`) and set SERVER_MANAGEMENT_TOKEN
@@ -99,3 +126,5 @@ networks:
 
 volumes:
   updater-state: {}
+  updater-ipc: {}
+  updater-maintenance: {}

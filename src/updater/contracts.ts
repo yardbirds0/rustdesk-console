@@ -157,8 +157,11 @@ export interface Installation {
       string,
       {
         IPAMConfig?: Record<string, unknown> | null;
+        Links?: string[] | null;
         Aliases?: string[] | null;
         DriverOpts?: Record<string, string> | null;
+        MacAddress?: string;
+        GwPriority?: number;
       }
     >;
     webId: string;
@@ -170,11 +173,14 @@ export interface Installation {
       string,
       {
         IPAMConfig?: Record<string, unknown> | null;
+        Links?: string[] | null;
         Aliases?: string[] | null;
         DriverOpts?: Record<string, string> | null;
+        MacAddress?: string;
+        GwPriority?: number;
       }
     >;
-    /** Present only in legacy 3-container Compose compatibility mode where a dedicated `updater` container hosts control IPC. */
+    /** Dedicated `updater` container identity (optional `updater` profile or legacy 1.12 Compose layout). */
     updaterId?: string;
     updaterName?: string;
     updaterImage?: string;
@@ -184,10 +190,15 @@ export interface Installation {
       string,
       {
         IPAMConfig?: Record<string, unknown> | null;
+        Links?: string[] | null;
         Aliases?: string[] | null;
         DriverOpts?: Record<string, string> | null;
+        MacAddress?: string;
+        GwPriority?: number;
       }
     >;
+    /** True when running from a legacy 1.12 CONSOLE_INSTALL_DIR Compose root layout. */
+    legacyComposeRoot?: boolean;
     overrideFile?: string;
     composeServices?: {
       backend: string;
