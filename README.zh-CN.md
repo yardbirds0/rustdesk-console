@@ -82,7 +82,7 @@ Console 不替代 hbbs/hbbr。它管理的是"谁可以使用、能管理哪些�
 
 | 方式 | 适合场景 | 是否支持界面内自动更新 |
 | --- | --- | --- |
-| Docker Compose | 生产环境首选，Linux Docker 主机 | ✅ 支持 |
+| Docker Compose | 生产环境首选，Linux Docker 主机 | ✅ 支持（按需启用 `updater` profile） |
 | 预编译二进制 + `install-linux.sh` | 全新 Linux + systemd 主机，不想依赖 Docker | ✅ 支持 |
 | Docker CLI 手动运行 | 临时测试、已有自定义编排 | ❌ 手动更新 |
 | 源码运行 | 开发、二次开发 | ❌ 手动更新 |
@@ -129,31 +129,39 @@ docker compose up -d
 http://服务器IP:21114
 ```
 
-默认启动两个业务容器（不再需要常驻 `updater` 容器、`CONSOLE_INSTALL_DIR` 或 `docker-compose.override.yml`，兼容群晖 Container Manager、飞牛 OS、Portainer 等图形化编排）：
+默认启动两个业务容器，**不挂载 `/var/run/docker.sock`**（也不再需要 `CONSOLE_INSTALL_DIR` 或 `docker-compose.override.yml`，兼容群晖 Container Manager、飞牛 OS、Portainer 等图形化编排）：
 
 | 容器 | 作用 |
 | --- | --- |
-| `rustdesk-console` | 后端 API（容器内 `3000` 端口，挂载 `/var/run/docker.sock` 时支持按需拉起临时容器完成自动更新；移除该挂载则降级为仅检查版本与手动更新） |
+| `rustdesk-console` | 后端 API（容器内 `3000` 端口，以 UID/GID `1000` 运行，不挂载 Docker socket；保留新版本检测与更新说明，默认通过 `docker compose pull && docker compose up -d` 手动更新） |
 | `rustdesk-console-web` | 前端 Nginx，映射到宿主机 `21114` |
 
-### 4. 同时部署 RustDesk 服务端（可选）
+### 4. 按需启用界面一键更新与 RustDesk 服务端（可选）
 
-如果还没有 hbbs/hbbr，可以让 Compose 一并启动：
+如果希望在管理界面中使用一键自动更新，可在 `.env` 中启用独立的 `updater` profile（零配置，无需 `CONSOLE_INSTALL_DIR` 或 `override` 文件）：
+
+```dotenv
+COMPOSE_PROFILES=updater
+```
+
+如果还没有 hbbs/hbbr，可启用 `server` profile（可与 `updater` 用逗号同时开启）：
 
 ```dotenv
 COMPOSE_PROFILES=server
+# 同时开启服务端与界面一键更新：
+# COMPOSE_PROFILES=server,updater
 RUSTDESK_RELAY_ADDRESS=relay.example.com:21117
 SERVER_MANAGEMENT_TOKEN=至少32位随机字符串
 ```
 
-然后重新执行 `docker compose up -d`。详见[集成 hbbs / hbbr](#集成-hbbs--hbbr-服务器管理)。
+然后重新执行 `docker compose up -d`。详见[系统更新](#系统更新)与[集成 hbbs / hbbr](#集成-hbbs--hbbr-服务器管理)。
 
 ### 5. 生产环境注意事项
 
 - 不要直接把未加密的 `21114` 暴露到公网。请在前面放 HTTPS 反向代理。
 - 首次登录后立即修改默认管理员密码。
 - 保护好 `.env`、`data/` 和恢复快照。
-- 后端业务进程以 UID/GID `1000` 运行，`data/` 需要对该账号可写；若不需要界面内自动更新，可移除 `rustdesk-console` 上的 `/var/run/docker.sock` 挂载。
+- 后端业务进程以 UID/GID `1000` 运行，`data/` 需要对该账号可写，且后端容器永远不挂载 `/var/run/docker.sock`；仅当显式启用 `updater` profile 时，`updater` 与临时更新容器才会挂载 Docker socket（具备宿主机容器管理权限，企业安全受限环境建议保持关闭并手动更新）。
 
 ## 方式二：Docker CLI
 
@@ -287,15 +295,15 @@ npm run start:prod
 
 | 变量 | 说明 |
 | --- | --- |
-| `COMPOSE_PROFILES` | 设为 `server` 时一并启动 hbbs/hbbr |
+| `COMPOSE_PROFILES` | 可选 profile：`server`（启动 hbbs/hbbr）、`updater`（启动独立界面更新容器）；可用逗号组合如 `server,updater` |
 | `RUSTDESK_RELAY_ADDRESS` | 对外公布的中继地址，例如 `relay.example.com:21117` |
 | `SERVER_MANAGEMENT_TOKEN` | hbbs/hbbr 管理令牌，至少 32 位随机字符 |
 | `SYSTEM_UPDATE_MYSQL_EXCLUSIVE_SCHEMA` | 确认 MySQL schema 专用于本应用 |
+| `SYSTEM_UPDATE_BACKUP_RETENTION` | Docker 自动更新保留的已完成更新备份数量，默认 `3`（设为 `0` 或 `unlimited` 关闭自动清理；活动任务和未完成恢复的备份不会被清理） |
 | `SYSTEM_UPDATE_INSTALLATION` | Linux systemd 更新器安装记录路径，由标准安装器生成 |
 | `SYSTEM_UPDATE_SOCKET` | 更新器 Unix socket 路径，由标准部署自动生成 |
 | `SYSTEM_UPDATE_MAINTENANCE_FILE` | 维护栅栏文件路径，由标准部署自动生成 |
-| `SYSTEM_UPDATE_SOCKET_UID` | Docker 模式下可访问更新器 socket 的用户 ID，默认 `1000` |
-| `SYSTEM_UPDATE_SOCKET_GID` | Linux systemd 模式下可访问更新器 socket 的组 ID，默认 `1000` |
+| `SYSTEM_UPDATE_SOCKET_GID` | 可访问更新器 socket 的组 ID，默认 `1000` |
 | `SOURCE_COMMIT` | 由官方构建注入，生产环境不要覆盖 |
 
 ## 首次登录与初始化
@@ -432,7 +440,7 @@ docker compose up -d
 
 - 在 `21114` 前放 HTTPS 反向代理，不要让明文登录暴露在公网。
 - `21120` 不要发布到宿主机。
-- 启用自动更新后不要随意修改 Compose 端口映射，配置漂移会阻止更新执行。
+- 启用自动更新时请保持固定宿主机端口映射（不要使用随机动态端口 `-P`）；旧版 `1.12.x` 启用 Compose 配置指纹校验时修改端口映射会触发配置漂移。
 - 受控更新器不会启动、停止或升级 hbbs/hbbr。
 
 ### 从旧版布局迁移
@@ -475,14 +483,14 @@ docker compose up -d
 
 支持受控更新的部署：
 
-- Linux Docker 部署（`docker compose`、群晖 Container Manager、Portainer、FnOS 或 `docker run`，需在后端容器挂载 `/var/run/docker.sock` 与 `/var/lib/rustdesk-console-updater` 持久卷）
+- Linux Docker 部署（在 `docker-compose.yml` 中通过 `COMPOSE_PROFILES=updater` 按需启用独立 `updater` 容器，兼容群晖 Container Manager、Portainer、FnOS 及 `docker compose -f`；要求官方在线镜像源的 `:latest` 镜像、固定端口映射、非 `--rm` 容器且非 Swarm/Kubernetes 编排；旧版 `1.12.x` 三容器 Compose 部署继续平滑兼容）
 - 标准 Linux + systemd 安装（`install-linux.sh`）
 
-其他部署（直接运行可执行文件、源码、Windows/macOS）需要手动更新，并在启动前执行数据库迁移。
+其他部署（默认两容器无 `updater` profile、禁外网或私有镜像仓库、直接运行可执行文件、源码、Windows/macOS）使用手动更新，并在启动前执行数据库迁移。
 
 ### 更新做了什么
 
-1. 校验正在运行的后端/前端容器、持久化挂载、官方 manifest 和镜像 SHA-256 digest（Linux systemd 同时校验受控配置文件哈希）；
+1. 校验正在运行的后端/前端/`updater` 容器、持久化挂载、官方 manifest 和镜像 SHA-256 digest（Linux systemd 同时校验受控配置文件哈希）；
 2. 下载并验证目标版本；
 3. 进入维护模式，阻止新的业务请求和后台写入；
 4. 备份数据库和业务文件；
@@ -494,8 +502,9 @@ docker compose up -d
 - 更新前仍建议自行做一次可验证的备份。
 - MySQL 备份需要应用 schema 的读取/恢复权限；密码通过受保护的 option file 传递，不会出现在命令行。
 - 更新不会执行项目级 `down`、不会删除 volume、不会升级 MySQL、不会改动 hbbs/hbbr。
-- 挂载 `/var/run/docker.sock` 等同于宿主机容器控制权限，请保护好部署目录和 `.env`；若不希望赋予容器控制权，可移除该挂载并改用手动拉取更新。
-- 如果出现 `recovery_required`，不要删除锁、清理维护标记或替换数据来"绕过"。Linux 使用 `sudo rustdesk-console-recover JOB_UUID`，Docker 使用后端镜像挂载 `/data`、原 `updater-state` 卷到 `/var/lib/rustdesk-console-updater` 与 `/var/run/docker.sock`，并传入 `-e SYSTEM_UPDATE_STATE_DIR=/var/lib/rustdesk-console-updater/state --system-update-mode=recover --job-id=JOB_UUID`。
+- 业务 API 容器永远不挂载 `/var/run/docker.sock` 和 `updater-state`，仅可选的 `updater` 容器和临时更新任务容器挂载 Docker socket。需要注意：挂载 `/var/run/docker.sock` 仍等同于宿主机容器管理权限（即使未开 `privileged`），请保护好部署目录、`.env` 和管理员凭据；不允许容器访问 Docker socket 的环境请保持 `updater` 关闭并改用手动更新。
+- Docker 自动更新默认仅保留最近 `3` 次已完成更新的备份（可通过 `SYSTEM_UPDATE_BACKUP_RETENTION` 调整，活动任务和 `recovery_required`/`failed`/`rolled_back` 恢复材料不会被自动清理）。
+- 如果出现 `recovery_required`，不要删除锁、清理维护标记或替换数据来"绕过"。Linux 使用 `sudo rustdesk-console-recover JOB_UUID`；Docker（`updater` profile）使用对应版本的后端镜像挂载 `/data`、项目的 `updater-state`/`updater-ipc`/`updater-maintenance` 卷（通常带 `<项目名>_` 前缀，可通过 `docker volume ls` 确认）及 `/var/run/docker.sock`，并传入 `-e SYSTEM_UPDATE_STATE_DIR=/var/lib/rustdesk-console-updater/state --system-update-mode=recover --job-id=JOB_UUID`。
 
 完整说明见 [Managed system updates](docs/system-update.md)。
 
@@ -631,7 +640,7 @@ map $http_upgrade $connection_upgrade {
 
 ### 6. 无法触发系统更新
 
-- Docker 部署需确保 `rustdesk-console` 容器挂载了可写的持久化 `/data` 目录/卷以及 `/var/run/docker.sock`，且前后端镜像来自官方源（Docker Hub、GHCR 或阿里云 ACR）的稳定发行版（`:nightly` 构建不支持自动更新）；
+- Docker 部署需在 `.env` 中启用 `COMPOSE_PROFILES=updater`（或 `server,updater`）启动独立 `updater` 容器，确保 `/data` 持久化挂载正常、容器未启用 `--rm` 且使用固定宿主机端口，且前后端及 `updater` 镜像来自官方在线源（Docker Hub、GHCR 或阿里云 ACR）的 `:latest` 稳定发行版（`:nightly` 构建、禁外网环境和私有镜像仓库不支持界面在线自动更新）；
 - 标准 Linux 部署需通过官方 `install-linux.sh` 安装并保持 `/etc/rustdesk-console/` 配置文件指纹一致；
 - 使用 MySQL / MariaDB 时需显式设置 `SYSTEM_UPDATE_MYSQL_EXCLUSIVE_SCHEMA=true` 以确认应用独占该 schema。
 
@@ -665,10 +674,12 @@ map $http_upgrade $connection_upgrade {
 
 ### Compose 部署
 
-| 路径 | 用途 |
+| 路径 / 卷 | 用途 |
 | --- | --- |
 | `data/` | SQLite 数据库、头像、构建产物等业务文件，属主为 UID/GID `1000` |
-| `/var/lib/rustdesk-console-updater/`（卷 `updater-state`） | 仅 root 可写的计划、任务记录、恢复快照与维护栅栏 |
+| 卷 `updater-state`（`/var/lib/rustdesk-console-updater`） | 仅 `updater` 与更新任务容器挂载的 root 私有目录（`0700`），存放计划、任务记录和恢复备份 |
+| 卷 `updater-ipc`（`/run/rustdesk-console-updater`） | 受限 Unix socket（`0660`，GID `1000`），后端容器只读挂载 |
+| 卷 `updater-maintenance`（`/var/lib/rustdesk-console-maintenance`） | 持久化维护栅栏文件，后端容器只读挂载 |
 | `data/server/` | hbbs 密钥、`db_v2.sqlite3`、管理数据 |
 | `data/server-relay/` | hbbr 数据和黑名单文件 |
 | `.env` | 部署配置，包含密钥，权限设为 `600` |

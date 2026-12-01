@@ -2,9 +2,15 @@ import { randomUUID } from 'node:crypto';
 import { createServer, Server } from 'node:http';
 import { promises as fs } from 'node:fs';
 import { basename, dirname, resolve } from 'node:path';
-import { CreateJobRequest, CreateJobResponse, JobRecord } from './contracts';
+import {
+  CreateJobRequest,
+  CreateJobResponse,
+  DeploymentAdapter,
+  JobRecord,
+} from './contracts';
 import { Planner } from './planner';
 import { assert, safeError } from './errors';
+import { validateInstallation } from './installation';
 import { digest, missing } from './io';
 import { terminal, UUID } from './store';
 import { readBuildInfo } from './build-info';
@@ -15,6 +21,9 @@ export class UpdateControl {
     readonly planner: Planner,
     private readonly reload: () => Promise<Planner> = () =>
       Promise.resolve(planner),
+    private readonly createDeploymentForJob?: (
+      record: JobRecord,
+    ) => DeploymentAdapter,
   ) {
     this.currentPlanner = planner;
   }
@@ -118,23 +127,30 @@ export class UpdateControl {
   }
   async reconcile(): Promise<void> {
     await this.serialized(async () => {
-      const existing = await this.currentPlanner.store.current();
-      if (
-        !existing ||
-        terminal(existing) ||
-        existing.view.status === 'recovery_required'
-      )
-        return;
-      const planner = await this.refreshPlanner();
-      const record = await planner.store.current();
+      const record = await this.currentPlanner.store.current();
       if (
         !record ||
         terminal(record) ||
         record.view.status === 'recovery_required'
       )
         return;
-      if (!(await planner.deployment.workerAlive(record.view.jobId)))
-        await planner.deployment.startWorker(record.view.jobId);
+      let deployment: DeploymentAdapter;
+      if (this.createDeploymentForJob) {
+        validateInstallation(record.originalInstallation);
+        deployment = this.createDeploymentForJob(record);
+      } else {
+        const planner = await this.refreshPlanner();
+        const refreshed = await planner.store.current();
+        if (
+          !refreshed ||
+          terminal(refreshed) ||
+          refreshed.view.status === 'recovery_required'
+        )
+          return;
+        deployment = planner.deployment;
+      }
+      if (!(await deployment.workerAlive(record.view.jobId)))
+        await deployment.startWorker(record.view.jobId);
     });
   }
   async dispatch(value: unknown): Promise<unknown> {
@@ -207,29 +223,18 @@ export class UpdateControl {
   }
   private async prepareSocketParentDir(
     socketPath: string,
-    useUidMode: boolean,
-    uid: number,
     gid: number,
   ): Promise<void> {
-    if (useUidMode) {
-      assert(
-        Number.isSafeInteger(uid) && uid > 0,
-        'IPC_USER_MISSING',
-        'The managed application user must be configured for the private updater socket.',
-      );
-    } else {
-      assert(
-        Number.isSafeInteger(gid) && gid > 0,
-        'IPC_GROUP_MISSING',
-        'The managed application group must be configured for the private updater socket.',
-      );
-    }
+    assert(
+      Number.isSafeInteger(gid) && gid > 0,
+      'IPC_GROUP_MISSING',
+      'The managed application group must be configured for the private updater socket.',
+    );
     const parent = dirname(socketPath);
     const resolvedParent = resolve(parent);
-    const isDedicatedDir = useUidMode
-      ? resolvedParent === '/run/rustdesk-console-updater'
-      : resolvedParent === '/run/rustdesk-console-updater' ||
-        basename(resolvedParent) === 'updater-ipc';
+    const isDedicatedDir =
+      resolvedParent === '/run/rustdesk-console-updater' ||
+      basename(resolvedParent) === 'updater-ipc';
     let existed = false;
     try {
       const stat = await fs.lstat(parent);
@@ -241,9 +246,8 @@ export class UpdateControl {
       );
       if (!isDedicatedDir) {
         const mode = stat.mode & 0o7777;
-        const traversable = useUidMode
-          ? (mode & 0o001) !== 0
-          : (mode & 0o001) !== 0 || (stat.gid === gid && (mode & 0o010) !== 0);
+        const traversable =
+          (mode & 0o001) !== 0 || (stat.gid === gid && (mode & 0o010) !== 0);
         assert(
           stat.uid === 0 &&
             traversable &&
@@ -256,20 +260,15 @@ export class UpdateControl {
       if (!missing(error)) throw error;
     }
     if (!existed || isDedicatedDir) {
-      const dirMode = useUidMode ? 0o755 : 0o750;
-      await fs.mkdir(parent, { recursive: true, mode: dirMode });
-      await fs.chown(parent, 0, useUidMode ? 0 : gid);
-      await fs.chmod(parent, dirMode);
+      await fs.mkdir(parent, { recursive: true, mode: 0o750 });
+      await fs.chown(parent, 0, gid);
+      await fs.chmod(parent, 0o750);
     }
   }
 
   async listen(socketPath: string): Promise<Server> {
-    const socketUidRaw = process.env.SYSTEM_UPDATE_SOCKET_UID;
-    const useUidMode =
-      socketUidRaw !== undefined && socketUidRaw.trim().length > 0;
-    const uid = useUidMode ? Number(socketUidRaw) : 0;
-    const gid = useUidMode ? 0 : Number(process.env.SYSTEM_UPDATE_SOCKET_GID);
-    await this.prepareSocketParentDir(socketPath, useUidMode, uid, gid);
+    const gid = Number(process.env.SYSTEM_UPDATE_SOCKET_GID);
+    await this.prepareSocketParentDir(socketPath, gid);
     try {
       await fs.unlink(socketPath);
     } catch (error: unknown) {
@@ -313,13 +312,8 @@ export class UpdateControl {
       server.listen(socketPath, resolveListen);
     });
     try {
-      if (useUidMode) {
-        await fs.chown(socketPath, uid, 0);
-        await fs.chmod(socketPath, 0o600);
-      } else {
-        await fs.chown(socketPath, 0, gid);
-        await fs.chmod(socketPath, 0o660);
-      }
+      await fs.chown(socketPath, 0, gid);
+      await fs.chmod(socketPath, 0o660);
     } catch (error: unknown) {
       await new Promise<void>((closeDone) => server.close(() => closeDone()));
       throw error;

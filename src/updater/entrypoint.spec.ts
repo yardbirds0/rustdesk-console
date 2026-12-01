@@ -165,6 +165,39 @@ describe('host recover command schedules the existing supervised worker', () => 
     );
   });
 
+  test('control.reconcile uses createDeploymentForJob without calling reload so host-reboot recovery works while backend is stopped', async () => {
+    const reload = jest.fn(() =>
+      Promise.reject(
+        new Error('live discovery should not run during active job reconcile'),
+      ),
+    );
+    const jobDeployment = {
+      ...context.deployment,
+      workerAlive: jest.fn(() => Promise.resolve(false)),
+      startWorker: jest.fn(() => Promise.resolve()),
+    };
+    const createDeploymentForJob = jest.fn(() => jobDeployment);
+    const control = new UpdateControl(
+      context.planner,
+      reload,
+      createDeploymentForJob,
+    );
+    const record = await recoveryJob();
+    record.view.status = 'running';
+    await context.store.saveJob(record);
+
+    await control.reconcile();
+    expect(reload).not.toHaveBeenCalled();
+    expect(createDeploymentForJob).toHaveBeenCalledTimes(1);
+    expect(createDeploymentForJob).toHaveBeenCalledWith(
+      expect.objectContaining({
+        view: expect.objectContaining({ jobId: record.view.jobId }),
+      }),
+    );
+    expect(jobDeployment.workerAlive).toHaveBeenCalledWith(record.view.jobId);
+    expect(jobDeployment.startWorker).toHaveBeenCalledWith(record.view.jobId);
+  });
+
   test('control.accept rejects reusing an executed planId under a new idempotencyKey while preserving same-key replay', async () => {
     const plan = await context.planner.create();
     const firstKey = '11111111-2222-4333-8444-555555555555';
@@ -206,58 +239,8 @@ describe('host recover command schedules the existing supervised worker', () => 
     ).rejects.toMatchObject({ code: 'PLAN_ALREADY_USED' });
   });
 
-  test('control.listen in UID mode validates pre-existing custom parent directories without mutating their permissions', async () => {
-    const originalSocketUid = process.env.SYSTEM_UPDATE_SOCKET_UID;
-    process.env.SYSTEM_UPDATE_SOCKET_UID = '1000';
-    const chmodSpy = jest.spyOn(fs, 'chmod').mockResolvedValue(undefined);
-    const chownSpy = jest.spyOn(fs, 'chown').mockResolvedValue(undefined);
-    const lstatSpy = jest.spyOn(fs, 'lstat').mockResolvedValue({
-      isDirectory: () => true,
-      isSymbolicLink: () => false,
-      uid: 0,
-      mode: 0o041777,
-    } as Awaited<ReturnType<typeof fs.lstat>>);
-    const control = new UpdateControl(context.planner);
-    const customSock =
-      process.platform === 'win32'
-        ? `\\\\.\\pipe\\console-custom-parent-${Date.now()}`
-        : join(context.root, 'control.sock');
-    let server: Awaited<ReturnType<typeof control.listen>> | undefined;
-    try {
-      server = await control.listen(customSock);
-      // Parent directory (`/tmp`-style 1777) must NOT have chmod/chown called on it; only the socket file itself is chowned/chmodded.
-      expect(chmodSpy).toHaveBeenCalledTimes(1);
-      expect(chmodSpy).toHaveBeenCalledWith(customSock, 0o600);
-      expect(chownSpy).toHaveBeenCalledTimes(1);
-      expect(chownSpy).toHaveBeenCalledWith(customSock, 1000, 0);
-
-      // Even a dedicated IPC directory must be rejected if pre-existing as a symlink.
-      lstatSpy.mockResolvedValueOnce({
-        isDirectory: () => true,
-        isSymbolicLink: () => true,
-        uid: 0,
-        mode: 0o120777,
-      } as Awaited<ReturnType<typeof fs.lstat>>);
-      await expect(
-        control.listen('/run/rustdesk-console-updater/control.sock'),
-      ).rejects.toMatchObject({ code: 'IPC_PARENT_UNSAFE' });
-    } finally {
-      if (server) {
-        await new Promise<void>((res) => server!.close(() => res()));
-      }
-      lstatSpy.mockRestore();
-      chmodSpy.mockRestore();
-      chownSpy.mockRestore();
-      if (originalSocketUid === undefined)
-        delete process.env.SYSTEM_UPDATE_SOCKET_UID;
-      else process.env.SYSTEM_UPDATE_SOCKET_UID = originalSocketUid;
-    }
-  });
-
-  test('control.listen in GID mode validates pre-existing custom parent without mutating permissions and rejects symlinks', async () => {
-    const originalSocketUid = process.env.SYSTEM_UPDATE_SOCKET_UID;
+  test('control.listen validates pre-existing custom parent without mutating permissions and rejects symlinks', async () => {
     const originalSocketGid = process.env.SYSTEM_UPDATE_SOCKET_GID;
-    delete process.env.SYSTEM_UPDATE_SOCKET_UID;
     process.env.SYSTEM_UPDATE_SOCKET_GID = '1000';
     const chmodSpy = jest.spyOn(fs, 'chmod').mockResolvedValue(undefined);
     const chownSpy = jest.spyOn(fs, 'chown').mockResolvedValue(undefined);
@@ -291,6 +274,18 @@ describe('host recover command schedules the existing supervised worker', () => 
       await expect(control.listen(customSock)).rejects.toMatchObject({
         code: 'IPC_PARENT_UNSAFE',
       });
+
+      // Even a dedicated IPC directory must be rejected if pre-existing as a symlink.
+      lstatSpy.mockResolvedValueOnce({
+        isDirectory: () => true,
+        isSymbolicLink: () => true,
+        uid: 0,
+        gid: 0,
+        mode: 0o120777,
+      } as Awaited<ReturnType<typeof fs.lstat>>);
+      await expect(
+        control.listen('/run/rustdesk-console-updater/control.sock'),
+      ).rejects.toMatchObject({ code: 'IPC_PARENT_UNSAFE' });
     } finally {
       if (server) {
         await new Promise<void>((res) => server!.close(() => res()));
@@ -298,9 +293,6 @@ describe('host recover command schedules the existing supervised worker', () => 
       lstatSpy.mockRestore();
       chmodSpy.mockRestore();
       chownSpy.mockRestore();
-      if (originalSocketUid === undefined)
-        delete process.env.SYSTEM_UPDATE_SOCKET_UID;
-      else process.env.SYSTEM_UPDATE_SOCKET_UID = originalSocketUid;
       if (originalSocketGid === undefined)
         delete process.env.SYSTEM_UPDATE_SOCKET_GID;
       else process.env.SYSTEM_UPDATE_SOCKET_GID = originalSocketGid;

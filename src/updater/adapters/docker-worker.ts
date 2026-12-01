@@ -1,7 +1,7 @@
 import { promises as fs } from 'node:fs';
 import { join } from 'node:path';
-import { Installation, InstalledComponent } from '../contracts';
-import { assert, UpdateError } from '../errors';
+import { Installation } from '../contracts';
+import { assert } from '../errors';
 import { terminal, UpdateStore, UUID } from '../store';
 import {
   DockerContainer,
@@ -14,13 +14,16 @@ import {
 import {
   findCoveringMount,
   findDockerSocketMount,
-  ManagedRole,
+  type ManagedRole,
   normalizePosixPath,
   parseEnvList,
+  pruneRetainedBackups,
+  readOptionalJson,
   reconstructWorkerMount,
+  resolveBackupRetentionCount,
 } from './docker-state';
 
-export function workerContainerName(jobId: string): string {
+function workerContainerName(jobId: string): string {
   assert(UUID.test(jobId), 'INVALID_ID', 'Invalid update job identifier.');
   return `rustdesk-console-update-${jobId}`;
 }
@@ -42,87 +45,9 @@ export async function isDockerWorkerAlive(
   return info.State.Running;
 }
 
-export async function verifyInContainerDaemon(params: {
-  engine: DockerEngine;
-  installation: Installation;
-  settings: NonNullable<Installation['docker']>;
-  expected: InstalledComponent;
-}): Promise<void> {
-  const { engine, installation, settings, expected } = params;
-  const defaultSocket = normalizePosixPath(
-    join(installation.ipcDir, 'control.sock'),
-  );
-  const probeScript = `
-    const http = require('node:http');
-    const req = http.request(
-      { socketPath: process.argv[1], method: 'POST', path: '/', timeout: 3000 },
-      (res) => {
-        let raw = '';
-        res.on('data', (c) => (raw += c.toString('utf8')));
-        res.on('end', () => {
-          if (res.statusCode !== 200) process.exit(2);
-          process.stdout.write(raw);
-        });
-      },
-    );
-    req.on('error', () => process.exit(3));
-    req.on('timeout', () => { req.destroy(); process.exit(4); });
-    req.end(JSON.stringify({ operation: 'health', body: {} }));
-  `;
-  for (let attempt = 0; attempt < 30; attempt++) {
-    try {
-      const backend = await engine.inspect(settings.backendName);
-      assert(
-        backend.State.Running,
-        'HELPER_VERIFY_FAILED',
-        'The backend container hosting the updater daemon is not running.',
-      );
-      const backendEnv = parseEnvList(backend.Config.Env);
-      const socketInsideBackend = normalizePosixPath(
-        backendEnv.SYSTEM_UPDATE_SOCKET || defaultSocket,
-      );
-      const result = await engine.execCommand(
-        settings.backendName,
-        ['node', '-e', probeScript, socketInsideBackend],
-        5_000,
-        '1000',
-      );
-      if (result.exitCode === 0 && result.stdout.trim()) {
-        const value = JSON.parse(result.stdout.trim()) as {
-          protocolVersion: number;
-          installationId: string;
-          activeJobId: string | null;
-          version: string;
-          sourceCommit: string;
-          ready: boolean;
-        };
-        assert(
-          value.protocolVersion === 1 &&
-            value.installationId === installation.installationId &&
-            Boolean(value.activeJobId) &&
-            value.ready === true &&
-            value.version === expected.version &&
-            value.sourceCommit === expected.sourceCommit,
-          'HELPER_VERIFY_FAILED',
-          'The in-container updater daemon did not match the target release.',
-        );
-        return;
-      }
-    } catch {
-      // Retry while docker-daemon finishes startup inside the recreated backend container.
-    }
-    await new Promise((resolveSleep) => setTimeout(resolveSleep, 1_000));
-  }
-  throw new UpdateError(
-    'HELPER_VERIFY_FAILED',
-    'The updated in-container updater daemon did not become ready.',
-  );
-}
-
 function buildWorkerSpec(params: {
   installation: Installation;
   settings: NonNullable<Installation['docker']>;
-  isThreeContainer: boolean;
   jobId: string;
   referenceControl: DockerContainer;
   workerImage: string;
@@ -132,7 +57,6 @@ function buildWorkerSpec(params: {
   const {
     installation,
     settings,
-    isThreeContainer,
     jobId,
     referenceControl,
     workerImage,
@@ -144,9 +68,7 @@ function buildWorkerSpec(params: {
   assert(
     socketMount,
     'DOCKER_SOCKET_MOUNT_MISSING',
-    isThreeContainer
-      ? 'Cannot spawn update worker without a mounted Docker socket on the updater container.'
-      : 'Cannot spawn update worker without a mounted Docker socket on the backend container.',
+    'Cannot spawn update worker without a mounted Docker socket on the updater container.',
   );
   const dataMount = findCoveringMount(mounts, installation.dataDir);
   assert(
@@ -196,7 +118,7 @@ function buildWorkerSpec(params: {
   }
 
   const controlEnv = parseEnvList(referenceControl.Config.Env);
-  const proxyEnv: string[] = [];
+  const forwardedEnv: string[] = [];
   for (const key of [
     'HTTPS_PROXY',
     'https_proxy',
@@ -204,12 +126,13 @@ function buildWorkerSpec(params: {
     'no_proxy',
     'NODE_EXTRA_CA_CERTS',
     'GITHUB_TOKEN',
+    'SYSTEM_UPDATE_BACKUP_RETENTION',
   ]) {
     const val = controlEnv[key] || process.env[key];
-    if (val) proxyEnv.push(`${key}=${val}`);
+    if (val) forwardedEnv.push(`${key}=${val}`);
   }
-  if (proxyEnv.some((e) => /^https_proxy=/i.test(e))) {
-    proxyEnv.push('NODE_USE_ENV_PROXY=1');
+  if (forwardedEnv.some((e) => /^https_proxy=/i.test(e))) {
+    forwardedEnv.push('NODE_USE_ENV_PROXY=1');
   }
   const workerSocket =
     process.env.SYSTEM_UPDATE_SOCKET ||
@@ -225,10 +148,10 @@ function buildWorkerSpec(params: {
       'SYSTEM_UPDATE_DEPLOYMENT=managed-compose',
       `SYSTEM_UPDATE_STATE_DIR=${installation.stateDir}`,
       `SYSTEM_UPDATE_MAINTENANCE_FILE=${installation.maintenanceFile}`,
-      ...(isThreeContainer ? [`SYSTEM_UPDATE_SOCKET=${workerSocket}`] : []),
+      `SYSTEM_UPDATE_SOCKET=${workerSocket}`,
       'DOCKER_SOCKET=/var/run/docker.sock',
       `DATA_DIR=${installation.dataDir}`,
-      ...proxyEnv,
+      ...forwardedEnv,
     ],
     Labels: {
       'io.rustdesk-console.update-job': jobId,
@@ -262,40 +185,68 @@ export async function startDockerWorker(params: {
   jobId: string;
 }): Promise<void> {
   const { engine, installation, settings, jobId } = params;
-  const isThreeContainer = Boolean(settings.updaterName);
+  assert(
+    settings.updaterName,
+    'DOCKER_LAYOUT_UNSUPPORTED',
+    'Automatic Docker updates require a dedicated updater container.',
+  );
   const name = workerContainerName(jobId);
   const record = await new UpdateStore(installation.stateDir)
     .job(jobId)
     .catch(() => null);
-  const controlRole: ManagedRole = isThreeContainer ? 'updater' : 'backend';
-  const controlName = isThreeContainer
-    ? settings.updaterName!
-    : settings.backendName;
+  const origDocker = record?.originalInstallation.docker;
+  const createdIds = record
+    ? await readOptionalJson<Partial<Record<ManagedRole, string>>>(
+        join(
+          installation.stateDir,
+          `docker-created-${record.plan.view.planId.slice(0, 12)}.json`,
+        ),
+        {},
+      )
+    : {};
+  const controlName = origDocker?.updaterName ?? settings.updaterName;
   const fallbackPrevName = record
     ? `${controlName}-previous-${record.plan.view.planId.slice(0, 12)}`
     : undefined;
+  const allowedControlIds = new Set<string>(
+    [origDocker?.updaterId, settings.updaterId, createdIds.updater].filter(
+      (id): id is string => Boolean(id),
+    ),
+  );
+  assert(
+    allowedControlIds.size > 0,
+    'OWNERSHIP_UNCERTAIN',
+    'Cannot verify updater container identity before launching update worker.',
+  );
 
   const liveControl = await engine.find(controlName);
   const prevControl = fallbackPrevName
     ? await engine.find(fallbackPrevName)
     : null;
-  const referenceControl = liveControl ?? prevControl;
+  const verifiedLive =
+    liveControl && allowedControlIds.has(liveControl.Id) ? liveControl : null;
+  const verifiedPrev =
+    prevControl && allowedControlIds.has(prevControl.Id) ? prevControl : null;
+  const referenceControl = verifiedLive ?? verifiedPrev;
 
-  const origDocker = record?.originalInstallation.docker;
-  const recordedNetworks: Record<string, DockerEndpoint> | undefined =
-    controlRole === 'updater'
-      ? origDocker?.updaterNetworks
-      : origDocker?.backendNetworks;
-  const networkSource =
-    recordedNetworks ?? referenceControl?.NetworkSettings?.Networks ?? {};
+  const networkSources: Record<string, DockerEndpoint>[] = [
+    origDocker?.updaterNetworks ??
+      referenceControl?.NetworkSettings?.Networks ??
+      {},
+    origDocker?.backendNetworks ?? settings.backendNetworks ?? {},
+  ];
   const endpoints: Record<string, ReturnType<typeof networkEndpoint>> = {};
-  for (const [netName, endpoint] of Object.entries(networkSource)) {
-    if (netName === 'host' || netName === 'none') continue;
-    endpoints[netName] = {
-      IPAMConfig: undefined,
-      Aliases: [],
-      DriverOpts: endpoint.DriverOpts ?? undefined,
-    };
+  for (const source of networkSources) {
+    for (const [netName, endpoint] of Object.entries(source)) {
+      if (netName === 'host' || netName === 'none' || endpoints[netName]) {
+        continue;
+      }
+      endpoints[netName] = {
+        IPAMConfig: undefined,
+        Aliases: [],
+        DriverOpts: endpoint.DriverOpts ?? undefined,
+      };
+    }
   }
 
   const hostMode = referenceControl?.HostConfig?.NetworkMode === 'host';
@@ -326,22 +277,18 @@ export async function startDockerWorker(params: {
 
   assert(
     referenceControl,
-    'DOCKER_NOT_FOUND',
-    isThreeContainer
-      ? 'Could not locate the updater or backup container to derive worker mounts.'
-      : 'Could not locate the backend or backup container to derive worker mounts.',
+    'OWNERSHIP_UNCERTAIN',
+    'Could not locate a verified updater or backup container to derive worker mounts.',
   );
   const workerImage =
-    (isThreeContainer
-      ? origDocker?.updaterImageId || settings.updaterImageId
-      : origDocker?.backendImageId || settings.backendImageId) ||
-    prevControl?.Image ||
+    origDocker?.updaterImageId ||
+    settings.updaterImageId ||
+    verifiedPrev?.Image ||
     referenceControl.Image;
 
   const workerSpec = buildWorkerSpec({
     installation,
     settings,
-    isThreeContainer,
     jobId,
     referenceControl,
     workerImage,
@@ -372,14 +319,16 @@ export async function startDockerWorker(params: {
 }
 
 /**
- * Best-effort cleanup of exited ephemeral helper containers and obsolete
- * `-previous-` rollback containers once their job has reached a terminal state.
+ * Best-effort cleanup of exited ephemeral helper containers, obsolete
+ * `-previous-` rollback containers, and excess retained backups once jobs
+ * reach a terminal state.
  */
 export async function cleanupFinishedDockerWorkers(
   engine: DockerEngine,
   store: UpdateStore,
   installationId: string,
   cleanedJobs?: Set<string>,
+  options?: { retentionCount?: number; log?: (line: string) => void },
 ): Promise<void> {
   const jobs = await store.jobs();
   for (const record of jobs) {
@@ -444,4 +393,10 @@ export async function cleanupFinishedDockerWorkers(
     }
     if (complete) cleanedJobs?.add(jobId);
   }
+  await pruneRetainedBackups({
+    stateDir: store.root,
+    jobs,
+    retentionCount: options?.retentionCount ?? resolveBackupRetentionCount(),
+    log: options?.log,
+  });
 }

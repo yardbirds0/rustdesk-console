@@ -7,6 +7,7 @@ import {
   DatabaseConfig,
   Installation,
   InstalledComponent,
+  JobRecord,
   OFFICIAL_REPOSITORIES,
   PersistedPlan,
   Platform,
@@ -36,14 +37,67 @@ export interface PreparedImageEntry {
   imageRef?: string;
 }
 
-export type PreparedImageRecord = string | PreparedImageEntry;
+const DEFAULT_BACKUP_RETENTION = 3;
 
-export function normalizePreparedEntry(
-  record: PreparedImageRecord | undefined,
-): PreparedImageEntry | null {
-  if (!record) return null;
-  if (typeof record === 'string') return { imageId: record };
-  return record;
+export function resolveBackupRetentionCount(
+  raw = process.env.SYSTEM_UPDATE_BACKUP_RETENTION,
+): number {
+  if (raw === undefined || raw.trim() === '') return DEFAULT_BACKUP_RETENTION;
+  const trimmed = raw.trim().toLowerCase();
+  if (trimmed === '0' || trimmed === 'unlimited') return 0;
+  if (/^\d+$/.test(trimmed)) {
+    const parsed = Number(trimmed);
+    if (Number.isSafeInteger(parsed) && parsed >= 1) return parsed;
+  }
+  return DEFAULT_BACKUP_RETENTION;
+}
+
+/**
+ * Prune backup directories belonging to older terminal `succeeded` jobs beyond
+ * `retentionCount`. Active jobs, failed/rolled_back/recovery_required jobs, and
+ * unknown backup directories are never pruned.
+ */
+export async function pruneRetainedBackups(params: {
+  stateDir: string;
+  jobs: readonly JobRecord[];
+  retentionCount?: number;
+  log?: (line: string) => void;
+}): Promise<string[]> {
+  const {
+    stateDir,
+    jobs,
+    retentionCount = resolveBackupRetentionCount(),
+    log = (line) => process.stderr.write(`${line}\n`),
+  } = params;
+  if (retentionCount <= 0) return [];
+  const succeeded = jobs
+    .filter((job) => job.view.status === 'succeeded')
+    .sort((a, b) =>
+      (b.view.finishedAt ?? b.view.updatedAt ?? b.view.createdAt).localeCompare(
+        a.view.finishedAt ?? a.view.updatedAt ?? a.view.createdAt,
+      ),
+    );
+  const candidates = succeeded.slice(retentionCount);
+  const pruned: string[] = [];
+  for (const job of candidates) {
+    const jobId = job.view.jobId;
+    if (!UUID.test(jobId)) continue;
+    const backupDir = join(stateDir, 'backups', jobId);
+    try {
+      const stat = await fs.lstat(backupDir);
+      if (stat.isSymbolicLink() || !stat.isDirectory()) continue;
+      await fs.rm(backupDir, { recursive: true, force: true });
+      pruned.push(jobId);
+      log(
+        `Pruned retained update backup for succeeded job ${jobId} (retention=${retentionCount}).`,
+      );
+    } catch (error: unknown) {
+      if (!missing(error)) {
+        log(`Failed to prune update backup for job ${jobId}.`);
+      }
+    }
+  }
+  return pruned;
 }
 
 export function resolveVerifiedDigestRef(
@@ -82,12 +136,7 @@ export interface OverrideBackup {
   writtenContent?: string;
 }
 
-export type SavedPortsMap = Record<
-  string,
-  NonNullable<DockerContainer['NetworkSettings']['Ports']>
->;
-
-export const LEGACY_OVERRIDE_NAMES = [
+const LEGACY_OVERRIDE_NAMES = [
   'compose.override.yml',
   'compose.override.yaml',
   'docker-compose.override.yml',
@@ -216,7 +265,7 @@ export function reconstructWorkerMount(
   };
 }
 
-export async function isRegularFile(filePath: string): Promise<boolean> {
+async function isRegularFile(filePath: string): Promise<boolean> {
   try {
     const stat = await fs.lstat(filePath);
     return stat.isFile() && !stat.isSymbolicLink();
@@ -225,7 +274,7 @@ export async function isRegularFile(filePath: string): Promise<boolean> {
   }
 }
 
-export async function isManagedImageOnlyOverride(
+async function isManagedImageOnlyOverride(
   filePath: string,
   requiredServices: readonly string[],
 ): Promise<boolean> {
@@ -342,7 +391,7 @@ function pinnedOverrideRef(
   return `${source.repository}@sha256:${target.artifact.sha256}`;
 }
 
-export function overrideImageRef(
+function overrideImageRef(
   component: Component,
   plan: PersistedPlan,
   liveContainer: DockerContainer,
@@ -502,20 +551,22 @@ export async function restoreTagMutations(
   engine: DockerEngine,
   mutations: readonly TagMutation[],
 ): Promise<void> {
-  // Only restore `:latest` tags that THIS job actually modified, and only if
-  // they still point to the image written by this job.
+  // Only restore or remove `:latest` tags that THIS job actually modified,
+  // and only if they still point to the image written by this job.
   for (const mutation of mutations) {
-    if (!mutation.previousId) continue;
     const currentTag = await findImageByRef(
       engine,
       `${mutation.repository}:${mutation.tag}`,
     );
-    if (currentTag?.Id === mutation.nextId) {
+    if (currentTag?.Id !== mutation.nextId) continue;
+    if (mutation.previousId) {
       await engine.tagImage(
         mutation.previousId,
         mutation.repository,
         mutation.tag,
       );
+    } else {
+      await engine.untagImage(mutation.repository, mutation.tag);
     }
   }
 }
@@ -544,24 +595,6 @@ export async function syncLatestTags(params: {
     }
     await engine.tagImage(imageId, repository, 'latest');
   }
-}
-
-export function extractActivePorts(
-  container: DockerContainer,
-): NonNullable<DockerContainer['NetworkSettings']['Ports']> | null {
-  if (!container.State.Running || !container.NetworkSettings?.Ports) {
-    return null;
-  }
-  const activePorts: NonNullable<DockerContainer['NetworkSettings']['Ports']> =
-    {};
-  for (const [port, bindings] of Object.entries(
-    container.NetworkSettings.Ports,
-  )) {
-    if (Array.isArray(bindings) && bindings.length > 0) {
-      activePorts[port] = structuredClone(bindings);
-    }
-  }
-  return Object.keys(activePorts).length > 0 ? activePorts : null;
 }
 
 export function syntheticComponent(
@@ -608,7 +641,7 @@ export function buildCommittedInstallation(params: {
   plan: PersistedPlan;
   backend: DockerContainer;
   web: DockerContainer;
-  updater: DockerContainer | null;
+  updater: DockerContainer;
   tracksLatestTag: (role: ManagedRole) => boolean;
 }): Installation {
   const {
@@ -635,17 +668,11 @@ export function buildCommittedInstallation(params: {
       webImageId: web.Image,
       webUsesLatest: tracksLatestTag('web'),
       webNetworks: structuredClone(web.NetworkSettings?.Networks ?? {}),
-      ...(updater
-        ? {
-            updaterId: updater.Id,
-            updaterImage: updater.Config.Image ?? settings.updaterImage,
-            updaterImageId: updater.Image,
-            updaterUsesLatest: tracksLatestTag('updater'),
-            updaterNetworks: structuredClone(
-              updater.NetworkSettings?.Networks ?? {},
-            ),
-          }
-        : {}),
+      updaterId: updater.Id,
+      updaterImage: updater.Config.Image ?? settings.updaterImage,
+      updaterImageId: updater.Image,
+      updaterUsesLatest: tracksLatestTag('updater'),
+      updaterNetworks: structuredClone(updater.NetworkSettings?.Networks ?? {}),
     },
   };
 }
@@ -708,26 +735,14 @@ export async function ensureInstallationId(stateDir: string): Promise<string> {
 
 export async function resolveDatabaseConfig(params: {
   env: Record<string, string>;
-  isLegacyUpdater: boolean;
   stateDir: string;
   dataDir: string;
   canPersistState: boolean;
   discoveryBlockers: Blocker[];
 }): Promise<DatabaseConfig> {
-  const {
-    env,
-    isLegacyUpdater,
-    stateDir,
-    dataDir,
-    canPersistState,
-    discoveryBlockers,
-  } = params;
-  const readDbEnv = (key: string): string | undefined =>
-    isLegacyUpdater ? env[key] : (env[key] ?? process.env[key]);
+  const { env, stateDir, dataDir, canPersistState, discoveryBlockers } = params;
   const readDbEnvTrimmed = (key: string): string | undefined =>
-    isLegacyUpdater
-      ? env[key]?.trim()
-      : env[key]?.trim() || process.env[key]?.trim();
+    env[key]?.trim();
 
   const rawDbType = (readDbEnvTrimmed('DB_TYPE') || 'sqlite').toLowerCase();
   if (rawDbType === 'mysql' || rawDbType === 'mariadb') {
@@ -742,7 +757,7 @@ export async function resolveDatabaseConfig(params: {
       });
     }
     const passwordFile = join(stateDir, 'mysql.password');
-    const storedPassword = `${readDbEnv('DB_PASSWORD') ?? ''}\n`;
+    const storedPassword = `${env.DB_PASSWORD ?? ''}\n`;
     if (validPort && canPersistState) {
       await fs.mkdir(stateDir, { recursive: true, mode: 0o700 });
       await assertProtectedStateDir(stateDir);
@@ -758,10 +773,9 @@ export async function resolveDatabaseConfig(params: {
       host: readDbEnvTrimmed('DB_HOST') || 'localhost',
       port: validPort ? parsedPort : 3306,
       username: readDbEnvTrimmed('DB_USERNAME') || 'root',
-      database: readDbEnv('DB_DATABASE') || 'rustdesk_console',
+      database: env.DB_DATABASE || 'rustdesk_console',
       passwordFile,
-      exclusiveSchema:
-        readDbEnv('SYSTEM_UPDATE_MYSQL_EXCLUSIVE_SCHEMA') === 'true',
+      exclusiveSchema: env.SYSTEM_UPDATE_MYSQL_EXCLUSIVE_SCHEMA === 'true',
     };
   }
   if (rawDbType !== 'sqlite') {

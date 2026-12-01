@@ -10,7 +10,7 @@ Use the standard `docker-compose.yml` and `.env` from the Docker installation. T
 docker compose up -d
 ```
 
-Without `COMPOSE_PROFILES` the deployment keeps the standard two-service layout (backend and web); hbbs/hbbr stay inactive and publish no ports. Keep `COMPOSE_PROFILES` in `.env` rather than in a shell variable so every later `docker compose` invocation resolves the same service set.
+Without `COMPOSE_PROFILES` the deployment keeps the standard two-service layout (backend and web, with no Docker socket mount); `hbbs`/`hbbr` and the optional `updater` stay inactive and publish no ports. To run both the RustDesk server and the optional WebUI updater together, set `COMPOSE_PROFILES=server,updater`. Keep `COMPOSE_PROFILES` in `.env` rather than in a shell variable so every later `docker compose` invocation resolves the same service set.
 
 The server profile uses the `databk/rustdesk-server` image and requires a build that includes the management API (any release newer than 1.0.1). It runs exactly two additional containers:
 
@@ -23,7 +23,7 @@ Both native services explicitly use `/data` as their working directory and `HOME
 
 Before enabling remote access, sign in and replace the default `databk` administrator password. Protocol ports are 21115-21119; the management listener 21120 stays inside the Compose network with no host publication. For production, terminate TLS at a host-local reverse proxy in front of the web port and do not publish unencrypted logins. The server containers write `./data/server` and `./data/server-relay` as root, and Console updates leave both directories untouched.
 
-Server management is independent of the updater's Docker socket usage in `docker-compose.yml`; the management feature itself mounts nothing. The managed updater never starts, stops or upgrades the hbbs/hbbr services.
+Server management is independent of the optional `updater` profile's Docker socket usage in `docker-compose.yml`; neither the backend API nor the server management feature mounts `/var/run/docker.sock`. The managed updater never starts, stops or upgrades the hbbs/hbbr services.
 
 ## Migrating an existing server profile
 
@@ -130,7 +130,7 @@ Use a maintenance window. Do **not** run `up`, `down`, `rm`, an image upgrade or
 
    `config` includes interpolated credentials; review it locally and do not paste it into an issue. Before ending maintenance, confirm the public key still matches the backup, original SQLite peer records remain, relay `relay-1` appears in the Services overview, and its configuration can be read and saved. Verify existing ban rules and custom relay configuration as well. If the original containers have already been removed, recovery requires a prior backup; a newly generated key pair cannot restore the former identity.
 
-On the current two-service Docker deployment, the in-container updater discovers recreated containers directly rather than hashing Compose files. Only deployments still running the legacy `1.12.x` three-service Compose updater fingerprint the **whole** Compose configuration and its files, where replacing this definition can produce `CONFIGURATION_DRIFT` and require separate reconciliation before managed updates. In either layout, preserve existing updater installation records, job journals, custom overrides and backups; do not delete updater state to force an update. See [Managed system updates](system-update.md) for the installation and migration contract.
+When using the optional `updater` profile in the current Docker Compose template, the updater discovers containers directly via the Docker Engine API rather than hashing Compose files. Only deployments still running the legacy `1.12.x` three-service Compose updater fingerprint the **whole** Compose configuration and its files, where replacing this definition can produce `CONFIGURATION_DRIFT` and require separate reconciliation before managed updates. In either layout, preserve existing updater installation records, job journals, custom overrides and backups; do not delete updater state to force an update. See [Managed system updates](system-update.md) for the installation and migration contract.
 
 ## Permissions and endpoints
 

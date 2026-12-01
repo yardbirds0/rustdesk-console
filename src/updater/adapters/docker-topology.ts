@@ -49,7 +49,7 @@ export function detectSelfContainerId(
   assert(
     host && /^[a-f0-9]{12,64}$/.test(host),
     'DEPLOYMENT_SELF_UNKNOWN',
-    'Could not determine the running backend container identity.',
+    'Could not determine the running container identity.',
   );
   return host;
 }
@@ -58,7 +58,7 @@ function formatHostForUrl(host: string): string {
   return host.includes(':') && !host.startsWith('[') ? `[${host}]` : host;
 }
 
-export function inferContainerPort(
+function inferContainerPort(
   container: DockerContainer,
   fallbackPort: number,
 ): number {
@@ -119,6 +119,24 @@ export function resolvePeerHttpOrigin(
   );
 }
 
+export const TRACKS_LATEST_LABEL = 'io.rustdesk-console.tracks-latest';
+
+export function detectUnsupportedOrchestrator(
+  container: DockerContainer,
+): string | null {
+  const keys = Object.keys(container.Config.Labels ?? {});
+  if (keys.some((key) => key.startsWith('com.docker.swarm.'))) {
+    return 'Docker Swarm';
+  }
+  if (keys.some((key) => key.startsWith('io.kubernetes.'))) {
+    return 'Kubernetes';
+  }
+  if (keys.some((key) => key.startsWith('com.hashicorp.nomad.'))) {
+    return 'Nomad';
+  }
+  return null;
+}
+
 function isHelperOrBackupContainer(
   labels: Record<string, string> | null | undefined,
   names?: string[] | null,
@@ -144,9 +162,13 @@ async function findPairedContainer(
   engine: DockerEngine,
   anchor: DockerContainer,
   role: Component,
+  explicitTarget?: string,
 ): Promise<DockerContainer> {
   const isWeb = role === 'web';
   const serviceName = isWeb ? 'rustdesk-console-web' : 'rustdesk-console';
+  const envHint = isWeb
+    ? 'SYSTEM_UPDATE_WEB_CONTAINER'
+    : 'SYSTEM_UPDATE_BACKEND_CONTAINER';
   const notFoundCode = isWeb
     ? 'DEPLOYMENT_WEB_NOT_FOUND'
     : 'DEPLOYMENT_BACKEND_NOT_FOUND';
@@ -154,12 +176,6 @@ async function findPairedContainer(
     ? 'DEPLOYMENT_WEB_AMBIGUOUS'
     : 'DEPLOYMENT_BACKEND_AMBIGUOUS';
 
-  const all = await engine.list(true);
-  const candidates = all.filter(
-    (item) =>
-      item.Id !== anchor.Id &&
-      !isHelperOrBackupContainer(item.Labels, item.Names),
-  );
   const safeInspect = async (id: string): Promise<DockerContainer | null> => {
     try {
       return await engine.inspect(id);
@@ -168,6 +184,37 @@ async function findPairedContainer(
       throw error;
     }
   };
+
+  const trimmedTarget = explicitTarget?.trim();
+  if (trimmedTarget) {
+    const explicit = await safeInspect(trimmedTarget);
+    assert(
+      explicit &&
+        explicit.Id !== anchor.Id &&
+        !isHelperOrBackupContainer(explicit.Config.Labels, [explicit.Name]),
+      notFoundCode,
+      `Could not locate the configured ${serviceName} container (${trimmedTarget}).`,
+    );
+    assert(
+      isWeb ||
+        explicit.Config.Labels?.['com.docker.compose.service'] !== 'updater',
+      notFoundCode,
+      `The configured ${envHint} container cannot be the updater container.`,
+    );
+    assert(
+      parseOfficialImage(explicit.Config.Image ?? '', role),
+      'UNTRUSTED_SOURCE',
+      `The configured ${serviceName} container does not use an official image.`,
+    );
+    return explicit;
+  }
+
+  const all = await engine.list(true);
+  const candidates = all.filter(
+    (item) =>
+      item.Id !== anchor.Id &&
+      !isHelperOrBackupContainer(item.Labels, item.Names),
+  );
 
   const project = anchor.Config.Labels?.['com.docker.compose.project'];
   if (project) {
@@ -200,40 +247,43 @@ async function findPairedContainer(
     return selected;
   }
 
-  const anchorNets = new Set(
-    Object.keys(anchor.NetworkSettings?.Networks ?? {}),
+  // Non-Compose deployments must share a dedicated user-defined network (never
+  // default `bridge` or `host`) and never match containers owned by another
+  // Compose project. Otherwise require explicit container naming via env var.
+  const anchorCustomNets = new Set(
+    Object.keys(anchor.NetworkSettings?.Networks ?? {}).filter(
+      (net) => net !== 'bridge' && net !== 'host' && net !== 'none',
+    ),
   );
-  const anchorHostMode = anchor.HostConfig?.NetworkMode === 'host';
   const sharedMatches: DockerContainer[] = [];
-  for (const item of candidates) {
-    const inspected = await safeInspect(item.Id);
-    if (!inspected) continue;
-    if (
-      !isWeb &&
-      inspected.Config.Labels?.['com.docker.compose.service'] === 'updater'
-    ) {
-      continue;
+  if (anchorCustomNets.size > 0) {
+    for (const item of candidates) {
+      if (item.Labels?.['com.docker.compose.project']) continue;
+      const inspected = await safeInspect(item.Id);
+      if (!inspected) continue;
+      if (inspected.Config.Labels?.['com.docker.compose.project']) continue;
+      if (
+        !isWeb &&
+        inspected.Config.Labels?.['com.docker.compose.service'] === 'updater'
+      ) {
+        continue;
+      }
+      if (!parseOfficialImage(inspected.Config.Image ?? '', role)) continue;
+      const targetNets = Object.keys(inspected.NetworkSettings?.Networks ?? {});
+      if (targetNets.some((net) => anchorCustomNets.has(net))) {
+        sharedMatches.push(inspected);
+      }
     }
-    if (!parseOfficialImage(inspected.Config.Image ?? '', role)) continue;
-    const targetNets = inspected.NetworkSettings?.Networks ?? {};
-    const sharesNet =
-      (anchorHostMode &&
-        (inspected.HostConfig?.NetworkMode === 'host' ||
-          Object.values(targetNets).some((ep) =>
-            Boolean(ep?.IPAddress || ep?.GlobalIPv6Address),
-          ))) ||
-      Object.keys(targetNets).some((net) => anchorNets.has(net));
-    if (sharesNet) sharedMatches.push(inspected);
   }
   const selected = selectUniqueContainerMatch(
     sharedMatches,
     ambiguousCode,
-    `Multiple ${serviceName} containers share the network; deploy each stack on its own network.`,
+    `Multiple ${serviceName} containers share the custom network; deploy with Docker Compose or set ${envHint}.`,
   );
   assert(
     selected,
     notFoundCode,
-    `Could not locate the paired ${serviceName} container.`,
+    `Could not uniquely locate the paired ${serviceName} container. Deploy with Docker Compose on a shared project, or set ${envHint} on a dedicated user-defined network.`,
   );
   return selected;
 }
@@ -241,15 +291,17 @@ async function findPairedContainer(
 export function findPairedBackendContainer(
   engine: DockerEngine,
   control: DockerContainer,
+  explicitTarget?: string,
 ): Promise<DockerContainer> {
-  return findPairedContainer(engine, control, 'backend');
+  return findPairedContainer(engine, control, 'backend', explicitTarget);
 }
 
 export function findPairedWebContainer(
   engine: DockerEngine,
   backend: DockerContainer,
+  explicitTarget?: string,
 ): Promise<DockerContainer> {
-  return findPairedContainer(engine, backend, 'web');
+  return findPairedContainer(engine, backend, 'web', explicitTarget);
 }
 
 function resolveVolumeSubpath(
@@ -265,11 +317,35 @@ function resolveVolumeSubpath(
   return posix.normalize(raw).replace(/^\/+/, '');
 }
 
+function normalizeBindSourceForCompare(value: string): string {
+  const forward = value.replace(/\\/g, '/');
+  const winDrive = /^([A-Za-z]):\/(.*)$/.exec(forward);
+  if (winDrive) {
+    return posix.resolve(
+      '/',
+      `__drive_${winDrive[1].toLowerCase()}__`,
+      winDrive[2],
+    );
+  }
+  const desktopMount =
+    /^\/(?:run\/desktop\/mnt\/host|host_mnt)\/([A-Za-z])(?:\/(.*))?$/.exec(
+      forward,
+    );
+  if (desktopMount) {
+    return posix.resolve(
+      '/',
+      `__drive_${desktopMount[1].toLowerCase()}__`,
+      desktopMount[2] ?? '',
+    );
+  }
+  return normalizePosixPath(value);
+}
+
 export function resolveDataDirInControl(
   control: DockerContainer,
   backend: DockerContainer,
   backendDataDir: string,
-  composeRoot: string,
+  composeRoot?: string,
 ): string | null {
   const backendMount = findCoveringMount(backend.Mounts ?? [], backendDataDir);
   if (!backendMount || !backendMount.RW) return null;
@@ -278,16 +354,19 @@ export function resolveDataDirInControl(
     normalizePosixPath(backendDataDir),
   );
   if (backendMount.Type === 'bind' && backendMount.Source) {
+    const backendSource = normalizeBindSourceForCompare(backendMount.Source);
     const hostDataPath = subRel
-      ? posix.join(normalizePosixPath(backendMount.Source), subRel)
-      : normalizePosixPath(backendMount.Source);
-    const normalizedRoot = normalizePosixPath(composeRoot);
+      ? posix.join(backendSource, subRel)
+      : backendSource;
+    const normalizedRoot = composeRoot
+      ? normalizePosixPath(composeRoot)
+      : normalizePosixPath(backendDataDir);
     let best: DockerContainer['Mounts'][number] | undefined;
     let bestPreferred = false;
     let bestLen = 0;
     for (const mount of control.Mounts ?? []) {
       if (mount.Type !== 'bind' || !mount.RW || !mount.Source) continue;
-      const src = normalizePosixPath(mount.Source);
+      const src = normalizeBindSourceForCompare(mount.Source);
       if (
         src !== '/' &&
         hostDataPath !== src &&
@@ -310,7 +389,7 @@ export function resolveDataDirInControl(
     }
     if (!best) return null;
     const controlRel = posix.relative(
-      normalizePosixPath(best.Source),
+      normalizeBindSourceForCompare(best.Source),
       hostDataPath,
     );
     return controlRel
@@ -352,6 +431,7 @@ export function resolveDataDirInControl(
 
 export function tracksContainerLatestTag(
   container: DockerContainer | null,
+  component: Component,
   persisted: {
     id?: string;
     image?: string;
@@ -361,14 +441,20 @@ export function tracksContainerLatestTag(
 ): boolean {
   const liveImage = container?.Config.Image ?? '';
   if (usesLatestTag(liveImage)) return true;
-  if (!container || !persisted.usesLatest || !persisted.image) return false;
+  if (!container) return false;
+  const labelRepo = container.Config.Labels?.[TRACKS_LATEST_LABEL];
+  if (labelRepo) {
+    const source = parseOfficialImage(liveImage, component);
+    if (source && source.repository === labelRepo) return true;
+  }
+  if (!persisted.usesLatest || !persisted.image) return false;
   if (persisted.image !== liveImage) return false;
   if (persisted.id && persisted.id !== container.Id) return false;
   if (persisted.imageId && persisted.imageId !== container.Image) return false;
   return true;
 }
 
-export async function findSharedLatestConflict(params: {
+async function findSharedLatestConflict(params: {
   engine: DockerEngine;
   managedIds: ReadonlySet<string>;
   ownProject: string | undefined;
@@ -376,6 +462,21 @@ export async function findSharedLatestConflict(params: {
 }): Promise<string | null> {
   const { engine, managedIds, ownProject, trackedRepos } = params;
   if (trackedRepos.length === 0) return null;
+  const matchesTrackedLatest = (
+    imageRef: string,
+    labels: Record<string, string> | undefined,
+  ): string | null => {
+    const trackedLabel = labels?.[TRACKS_LATEST_LABEL];
+    for (const { component, repository } of trackedRepos) {
+      if (parseOfficialImage(imageRef, component)?.repository !== repository) {
+        continue;
+      }
+      if (usesLatestTag(imageRef) || trackedLabel === repository) {
+        return repository;
+      }
+    }
+    return null;
+  };
   const all = await engine.list(true);
   for (const item of all) {
     if (managedIds.has(item.Id)) continue;
@@ -385,29 +486,25 @@ export async function findSharedLatestConflict(params: {
     const isOtherProject = Boolean(otherProject && otherProject !== ownProject);
     if (!isRunning && !isOtherProject) continue;
 
-    let imageRef = item.Image ?? '';
+    const imageRef = item.Image ?? '';
+    const directMatch = matchesTrackedLatest(imageRef, item.Labels);
+    if (directMatch) return directMatch;
+
     const svc = item.Labels?.['com.docker.compose.service'];
     const looksRelated =
       imageRef.startsWith('sha256:') ||
+      Boolean(item.Labels?.[TRACKS_LATEST_LABEL]) ||
       svc === 'rustdesk-console' ||
       svc === 'rustdesk-console-web' ||
       svc === 'updater';
-    for (const { component, repository } of trackedRepos) {
-      if (parseOfficialImage(imageRef, component)?.repository === repository) {
-        return repository;
-      }
-    }
     if (looksRelated) {
       const inspected = await engine.inspect(item.Id).catch(() => null);
       if (!inspected) continue;
-      imageRef = inspected.Config.Image ?? '';
-      for (const { component, repository } of trackedRepos) {
-        if (
-          parseOfficialImage(imageRef, component)?.repository === repository
-        ) {
-          return repository;
-        }
-      }
+      const inspectedMatch = matchesTrackedLatest(
+        inspected.Config.Image ?? '',
+        inspected.Config.Labels,
+      );
+      if (inspectedMatch) return inspectedMatch;
     }
   }
   return null;
@@ -426,13 +523,12 @@ export async function validateDeploymentDefinitionSync(params: {
   const docker = installation.docker;
   if (!docker || docker.overrideFile) return;
 
-  const isLegacy = Boolean(docker.updaterName);
-  const roles: (readonly [
+  const roles: readonly [
     ManagedRole,
     Component,
     DockerContainer | null,
     boolean,
-  ])[] = [
+  ][] = [
     [
       'backend',
       'backend',
@@ -445,15 +541,13 @@ export async function validateDeploymentDefinitionSync(params: {
       web,
       docker.webUsesLatest ?? usesLatestTag(web?.Config.Image ?? ''),
     ],
-  ];
-  if (isLegacy) {
-    roles.push([
+    [
       'updater',
       'backend',
       control,
       docker.updaterUsesLatest ?? usesLatestTag(control.Config.Image ?? ''),
-    ]);
-  }
+    ],
+  ];
 
   const managedIds = new Set<string>();
   const trackedRepos: { component: Component; repository: string }[] = [];
@@ -532,7 +626,14 @@ export function collectLatestTagTargets(params: {
   for (const [role, component, live, updated] of candidates) {
     if (!live || !updated || !tracksLatestTag(role)) continue;
     const source = parseOfficialImage(configuredImage(role), component);
-    if (source) {
+    if (
+      source &&
+      !targets.some(
+        (entry) =>
+          entry.repository === source.repository &&
+          entry.imageId === live.Image,
+      )
+    ) {
       targets.push({ repository: source.repository, imageId: live.Image });
     }
   }
