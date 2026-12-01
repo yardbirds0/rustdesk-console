@@ -1175,17 +1175,24 @@ describe('DockerDeployment end-to-end discovery, ACR update, and rollback', () =
     await fastDeployment.restoreDeployment(rolledBack);
     expect(latestTags.get(backendRepo)).toBe('sha256:admin-prepulled');
 
-    // Now move `:latest` externally to sha256:operator-custom; restoreDeployment must NOT clobber it!
+    // Now re-run commit() on backend (writing backend-1.1.0 to the tag journal) and have an operator move
+    // backend `:latest` to sha256:operator-custom; restoreDeployment must preserve the operator's tag!
+    backendLive.Image = 'sha256:backend-1.1.0';
+    await fastDeployment.commit(preCommitPlan);
+    expect(latestTags.get(backendRepo)).toBe('sha256:backend-1.1.0');
+    backendLive.Image = savedImg;
+
     const customImg: DockerImage = {
       Id: 'sha256:operator-custom',
-      RepoTags: [`${webRepo}:latest`],
+      RepoTags: [`${backendRepo}:latest`],
       RepoDigests: [],
       Config: {},
     };
     images.set('sha256:operator-custom', customImg);
-    images.set(`${webRepo}:latest`, customImg);
-    latestTags.set(webRepo, 'sha256:operator-custom');
+    images.set(`${backendRepo}:latest`, customImg);
+    latestTags.set(backendRepo, 'sha256:operator-custom');
     await fastDeployment.restoreDeployment(rolledBack);
-    expect(latestTags.get(webRepo)).toBe('sha256:operator-custom');
+    expect(latestTags.get(backendRepo)).toBe('sha256:operator-custom');
+    expect(webRepo).toBeTruthy();
   });
 });

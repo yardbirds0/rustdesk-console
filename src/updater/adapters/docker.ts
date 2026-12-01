@@ -1365,6 +1365,15 @@ export class DockerDeployment implements DeploymentAdapter {
     );
   }
 
+  private async findImageByRef(ref: string): Promise<{ Id: string } | null> {
+    try {
+      return await this.engine.image(ref);
+    } catch (error: unknown) {
+      if (safeError(error).code === 'DOCKER_NOT_FOUND') return null;
+      throw error;
+    }
+  }
+
   async restoreDeployment(record: JobRecord): Promise<void> {
     const planId = record.plan.view.planId;
     const origDocker = record.originalInstallation.docker;
@@ -1375,9 +1384,9 @@ export class DockerDeployment implements DeploymentAdapter {
     // they still point to the image written by this job.
     for (const mutation of tagMutations) {
       if (!mutation.previousId) continue;
-      const currentTag = await this.engine
-        .image(`${mutation.repository}:${mutation.tag}`)
-        .catch(() => null);
+      const currentTag = await this.findImageByRef(
+        `${mutation.repository}:${mutation.tag}`,
+      );
       if (currentTag?.Id === mutation.nextId) {
         await this.engine.tagImage(
           mutation.previousId,
@@ -1475,9 +1484,9 @@ export class DockerDeployment implements DeploymentAdapter {
       );
       if (!source) continue;
       const live = change.component === 'backend' ? backend : web;
-      const existingTag = await this.engine
-        .image(`${source.repository}:latest`)
-        .catch(() => null);
+      const existingTag = await this.findImageByRef(
+        `${source.repository}:latest`,
+      );
       const previousId = existingTag?.Id ?? null;
       if (previousId === live.Image) continue;
       if (

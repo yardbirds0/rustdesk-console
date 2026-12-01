@@ -25,6 +25,7 @@ function postUnix(socketPath, payload) {
       },
     );
     req.on('error', reject);
+    req.on('timeout', () => req.destroy(new Error('timeout')));
     req.end(JSON.stringify(payload));
   });
 }
@@ -108,8 +109,17 @@ test('legacy compose-bootstrap compatibility shim serves read-only health/curren
     body: {},
   });
   assert.equal(capabilities.status, 200);
-  assert.equal(capabilities.body.supported, false);
-  assert.equal(capabilities.body.ready, false);
+  assert.deepEqual(capabilities.body, {
+    protocolVersion: 1,
+    installationId,
+    deployment: 'managed-compose',
+    database: null,
+    current: null,
+    supported: false,
+    ready: false,
+    blockers: capabilities.body.blockers,
+    activeJobId: jobId,
+  });
   assert.equal(capabilities.body.blockers[0].code, 'COMPOSE_LAYOUT_UNSUPPORTED');
 
   const plan = await postUnix(socketPath, { operation: 'plans', body: {} });

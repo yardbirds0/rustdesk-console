@@ -94,7 +94,20 @@ async function resolveContext(options = {}) {
       idRecord.installationId) ||
     options.fallbackInstallationId ||
     randomUUID();
-  return { installationId, stateDir };
+  const database =
+    persisted?.database?.kind === 'sqlite' ||
+    persisted?.database?.kind === 'mysql'
+      ? persisted.database.kind
+      : null;
+  const current =
+    typeof persisted?.current?.backend?.version === 'string' &&
+    typeof persisted?.current?.web?.version === 'string'
+      ? {
+          backend: persisted.current.backend.version,
+          web: persisted.current.web.version,
+        }
+      : null;
+  return { installationId, stateDir, database, current };
 }
 
 export async function startLegacyCompatServer(options = {}) {
@@ -200,16 +213,21 @@ export async function startLegacyCompatServer(options = {}) {
             send(200, record.view);
             return;
           }
-          case 'capabilities':
+          case 'capabilities': {
+            const current = await loadCurrentJob(context.stateDir);
             send(200, {
               protocolVersion: 1,
               installationId: context.installationId,
               deployment: 'managed-compose',
+              database: context.database,
+              current: context.current,
               supported: false,
               ready: false,
               blockers: [LEGACY_BLOCKER],
+              activeJobId: current?.view?.jobId ?? null,
             });
             return;
+          }
           case 'plans':
           case 'jobs':
             send(409, LEGACY_BLOCKER);
@@ -239,8 +257,13 @@ export async function startLegacyCompatServer(options = {}) {
     Number.isSafeInteger(gid) &&
     gid > 0
   ) {
-    await fs.chown(socketPath, 0, gid);
-    await fs.chmod(socketPath, 0o660);
+    try {
+      await fs.chown(socketPath, 0, gid);
+      await fs.chmod(socketPath, 0o660);
+    } catch (error) {
+      await new Promise((closeResolve) => server.close(() => closeResolve()));
+      throw error;
+    }
   }
   return server;
 }
