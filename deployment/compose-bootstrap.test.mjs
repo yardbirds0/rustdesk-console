@@ -411,7 +411,18 @@ test('compose-bootstrap stays in standby while a job file is unreadable and hand
     },
   });
 
-  await new Promise((r) => setTimeout(r, 90));
+  // Wait for compatibility standby server to become ready, proving bootstrap inspected the corrupt record.
+  let health;
+  for (let attempt = 0; attempt < 40; attempt++) {
+    try {
+      health = await postUnix(socketPath, { operation: 'health', body: {} });
+      break;
+    } catch {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+  }
+  assert.equal(health?.status, 200);
+  await new Promise((r) => setTimeout(r, 60));
   assert.equal(launched, 0);
 
   // Once the job record is readable and terminal, handover proceeds cleanly.

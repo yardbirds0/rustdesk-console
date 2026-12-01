@@ -458,9 +458,9 @@ function resolveVolumeSubpath(
   const configured = (container.HostConfig?.Mounts ?? []).find(
     (item) => normalizePosixPath(item.Target) === normDest,
   );
-  const raw = configured?.VolumeOptions?.Subpath?.trim() ?? '';
+  const raw = configured?.VolumeOptions?.Subpath ?? '';
   if (!raw) return '';
-  return posix.normalize(raw.replace(/\\/g, '/')).replace(/^\/+/, '');
+  return posix.normalize(raw).replace(/^\/+/, '');
 }
 
 function resolveDataDirInControl(
