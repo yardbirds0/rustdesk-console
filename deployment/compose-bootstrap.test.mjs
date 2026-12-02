@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import {
+  buildLegacyRecoveryCommand,
   isPendingLegacyComposeJob,
   runComposeBootstrap,
   startLegacyCompatServer,
@@ -571,4 +572,42 @@ test('compose-bootstrap stays in standby while a job file is unreadable and hand
   await launchedPromise;
   assert.equal(await bootstrapPromise, 0);
   assert.equal(launched, 1);
+});
+
+test('buildLegacyRecoveryCommand POSIX-quotes spaces and special characters and preserves custom Docker socket', () => {
+  const jobId = randomUUID();
+  const cmd = buildLegacyRecoveryCommand(
+    {
+      view: { jobId },
+      originalInstallation: {
+        stateDir: "/opt/my console's $dir/updater-state",
+        compose: {
+          projectDirectory: "/opt/my console's $dir",
+          workerImage: `databk/rustdesk-console@sha256:${'a'.repeat(64)}`,
+        },
+      },
+    },
+    { dockerSocket: '/var/packages/Container Manager/docker.sock' },
+  );
+  assert.ok(
+    cmd.includes(
+      "-v '/var/packages/Container Manager/docker.sock:/var/packages/Container Manager/docker.sock'",
+    ),
+  );
+  assert.ok(
+    cmd.includes(
+      "-e 'DOCKER_SOCKET=/var/packages/Container Manager/docker.sock'",
+    ),
+  );
+  assert.ok(
+    cmd.includes(
+      "-v '/opt/my console'\\''s $dir:/opt/my console'\\''s $dir'",
+    ),
+  );
+  assert.ok(
+    cmd.includes(
+      "-e 'SYSTEM_UPDATE_INSTALLATION=/opt/my console'\\''s $dir/updater-state/installation.json'",
+    ),
+  );
+  assert.ok(cmd.includes(`--job-id=${jobId}`));
 });

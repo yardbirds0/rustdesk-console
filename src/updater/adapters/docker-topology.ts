@@ -1,5 +1,4 @@
 import { readFileSync } from 'node:fs';
-import { posix, resolve } from 'node:path';
 import { Blocker, Component, Installation, PersistedPlan } from '../contracts';
 import { assert, safeError, UpdateError } from '../errors';
 import {
@@ -9,12 +8,11 @@ import {
   usesLatestTag,
 } from './docker-engine';
 import {
-  findCoveringMount,
   type ManagedRole,
-  normalizePosixPath,
   parseEnvList,
   stripLeadingSlash,
 } from './docker-state';
+export { resolveDataDirInControl } from './docker-mounts';
 
 export function detectSelfContainerId(
   mountinfoReader: () => string = () =>
@@ -120,6 +118,9 @@ export function resolvePeerHttpOrigin(
 }
 
 export const TRACKS_LATEST_LABEL = 'io.rustdesk-console.tracks-latest';
+export const INSTALLATION_LABEL = 'io.rustdesk-console.installation';
+export const UPDATE_PLAN_LABEL = 'io.rustdesk-console.update-plan';
+export const MANAGED_ROLE_LABEL = 'io.rustdesk-console.managed-role';
 
 export function detectUnsupportedOrchestrator(
   container: DockerContainer,
@@ -302,131 +303,6 @@ export function findPairedWebContainer(
   explicitTarget?: string,
 ): Promise<DockerContainer> {
   return findPairedContainer(engine, backend, 'web', explicitTarget);
-}
-
-function resolveVolumeSubpath(
-  container: DockerContainer,
-  destination: string,
-): string {
-  const normDest = normalizePosixPath(destination);
-  const configured = (container.HostConfig?.Mounts ?? []).find(
-    (item) => normalizePosixPath(item.Target) === normDest,
-  );
-  const raw = configured?.VolumeOptions?.Subpath ?? '';
-  if (!raw) return '';
-  return posix.normalize(raw).replace(/^\/+/, '');
-}
-
-function normalizeBindSourceForCompare(value: string): string {
-  const forward = value.replace(/\\/g, '/');
-  const winDrive = /^([A-Za-z]):\/(.*)$/.exec(forward);
-  if (winDrive) {
-    return posix.resolve(
-      '/',
-      `__drive_${winDrive[1].toLowerCase()}__`,
-      winDrive[2],
-    );
-  }
-  const desktopMount =
-    /^\/(?:run\/desktop\/mnt\/host|host_mnt)\/([A-Za-z])(?:\/(.*))?$/.exec(
-      forward,
-    );
-  if (desktopMount) {
-    return posix.resolve(
-      '/',
-      `__drive_${desktopMount[1].toLowerCase()}__`,
-      desktopMount[2] ?? '',
-    );
-  }
-  return normalizePosixPath(value);
-}
-
-export function resolveDataDirInControl(
-  control: DockerContainer,
-  backend: DockerContainer,
-  backendDataDir: string,
-  composeRoot?: string,
-): string | null {
-  const backendMount = findCoveringMount(backend.Mounts ?? [], backendDataDir);
-  if (!backendMount || !backendMount.RW) return null;
-  const subRel = posix.relative(
-    normalizePosixPath(backendMount.Destination),
-    normalizePosixPath(backendDataDir),
-  );
-  if (backendMount.Type === 'bind' && backendMount.Source) {
-    const backendSource = normalizeBindSourceForCompare(backendMount.Source);
-    const hostDataPath = subRel
-      ? posix.join(backendSource, subRel)
-      : backendSource;
-    const normalizedRoot = composeRoot
-      ? normalizePosixPath(composeRoot)
-      : normalizePosixPath(backendDataDir);
-    let best: DockerContainer['Mounts'][number] | undefined;
-    let bestPreferred = false;
-    let bestLen = 0;
-    for (const mount of control.Mounts ?? []) {
-      if (mount.Type !== 'bind' || !mount.RW || !mount.Source) continue;
-      const src = normalizeBindSourceForCompare(mount.Source);
-      if (
-        src !== '/' &&
-        hostDataPath !== src &&
-        !hostDataPath.startsWith(`${src}/`)
-      ) {
-        continue;
-      }
-      const dest = normalizePosixPath(mount.Destination);
-      const preferred =
-        dest === normalizedRoot || dest.startsWith(`${normalizedRoot}/`);
-      if (
-        !best ||
-        (preferred && !bestPreferred) ||
-        (preferred === bestPreferred && src.length > bestLen)
-      ) {
-        best = mount;
-        bestPreferred = preferred;
-        bestLen = src.length;
-      }
-    }
-    if (!best) return null;
-    const controlRel = posix.relative(
-      normalizeBindSourceForCompare(best.Source),
-      hostDataPath,
-    );
-    return controlRel
-      ? resolve(best.Destination, ...controlRel.split('/'))
-      : resolve(best.Destination);
-  }
-  if (backendMount.Type === 'volume' && backendMount.Name) {
-    const backendSubpath = resolveVolumeSubpath(
-      backend,
-      backendMount.Destination,
-    );
-    const backendVolPath = posix.resolve('/', backendSubpath, subRel || '.');
-    for (const mount of control.Mounts ?? []) {
-      if (
-        mount.Type !== 'volume' ||
-        !mount.RW ||
-        mount.Name !== backendMount.Name
-      ) {
-        continue;
-      }
-      const controlSubpath = resolveVolumeSubpath(control, mount.Destination);
-      const controlVolRoot = posix.resolve('/', controlSubpath || '.');
-      if (
-        backendVolPath !== controlVolRoot &&
-        !backendVolPath.startsWith(
-          controlVolRoot === '/' ? '/' : `${controlVolRoot}/`,
-        )
-      ) {
-        continue;
-      }
-      const relFromControl = posix.relative(controlVolRoot, backendVolPath);
-      return relFromControl
-        ? resolve(mount.Destination, ...relFromControl.split('/'))
-        : resolve(mount.Destination);
-    }
-  }
-  return null;
 }
 
 export function tracksContainerLatestTag(
