@@ -103,7 +103,9 @@ docker compose up -d
 
 The frontend is accessible at `http://localhost:21114`. By default, only the backend and web containers start — neither mounts `/var/run/docker.sock` — keeping version checks and release notes active while you update manually with `docker compose pull && docker compose up -d`. To enable WebUI one-click updates via the dedicated `updater` container (which mounts `/var/run/docker.sock`), set `COMPOSE_PROFILES=updater` in `.env` (or `COMPOSE_PROFILES=server,updater` to also run the RustDesk server `hbbs`/`hbbr`); see [Managed system updates](docs/system-update.md) and [Server management](docs/server-management.md). Startup never initiates an upgrade.
 
-See [Managed system updates](docs/system-update.md) for SQLite/MySQL prerequisites, security boundaries, data protection, supported installations and recovery. The backend API runs as UID/GID 1000 and never mounts `/var/run/docker.sock`.
+> **Upgrading from a legacy `1.12.x` 3-container Compose setup:** Existing deployments do not need to modify `docker-compose.yml`. If you choose to switch to the new template, remove any leftover `docker-compose.override.yml` following [the migration steps](docs/system-update.md#existing-3-container-compose-installations-112x); otherwise Compose will continue loading the old pinned image digests and `docker compose pull && up -d` will not upgrade.
+
+See [Managed system updates](docs/system-update.md) for SQLite/MySQL prerequisites, security boundaries, `:latest` cache/retention rules (`SYSTEM_UPDATE_BACKUP_RETENTION`, default `3` on new `updater`-profile installs), supported installations and recovery. The backend API runs as UID/GID 1000 and never mounts `/var/run/docker.sock`.
 
 Log verbosity is controlled with `LOG_LEVEL` (default `log`); see [Logging](docs/logging.md).
 

@@ -544,6 +544,15 @@ test('compose-bootstrap stays in standby while a job file is unreadable and hand
     }
   }
   assert.equal(health?.status, 200);
+  const unreadableCaps = await postUnix(socketPath, {
+    operation: 'capabilities',
+    body: {},
+  });
+  assert.equal(unreadableCaps.status, 200);
+  assert.equal(unreadableCaps.body.blockers?.[0]?.code, 'STATE_UNREADABLE');
+  assert.ok(
+    unreadableCaps.body.blockers?.[0]?.message.includes(`${jobId}.json`),
+  );
   await new Promise((r) => setTimeout(r, 60));
   assert.equal(launched, 0);
 

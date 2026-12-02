@@ -162,6 +162,7 @@ SERVER_MANAGEMENT_TOKEN=至少32位随机字符串
 - 首次登录后立即修改默认管理员密码。
 - 保护好 `.env`、`data/` 和恢复快照。
 - 后端业务进程以 UID/GID `1000` 运行，`data/` 需要对该账号可写，且后端容器永远不挂载 `/var/run/docker.sock`；仅当显式启用 `updater` profile 时，`updater` 与临时更新容器才会挂载 Docker socket（具备宿主机容器管理权限，企业安全受限环境建议保持关闭并手动更新）。
+- **从旧版 `1.12.x` 三容器模板切换至新模板时**：请务必按 [迁移步骤](docs/system-update.md#existing-3-container-compose-installations-112x) 删除残留的 `docker-compose.override.yml`，否则 Compose 会继续加载旧的 digest 锁定文件，导致手动 `docker compose pull && up -d` 静默不升级或界面预检报 `DEPLOYMENT_IMAGE_PINNED`。
 
 ## 方式二：Docker CLI
 

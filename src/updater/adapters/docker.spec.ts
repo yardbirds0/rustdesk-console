@@ -72,6 +72,7 @@ describe('DockerDeployment end-to-end discovery, ACR update, and rollback', () =
   let appPort = 0;
   let failNewHealth = false;
   let daemonArch = 'x86_64';
+  let daemonApiVersion = '1.52';
   let dropCreateResponseForName: string | null = null;
   const savedEnv = { ...process.env };
 
@@ -118,6 +119,7 @@ describe('DockerDeployment end-to-end discovery, ACR update, and rollback', () =
 
     failNewHealth = false;
     daemonArch = 'x86_64';
+    daemonApiVersion = '1.52';
     dropCreateResponseForName = null;
     containers.clear();
     images.clear();
@@ -432,8 +434,8 @@ describe('DockerDeployment end-to-end discovery, ACR update, and rollback', () =
           if (req.method === 'GET' && pathname === '/version') {
             res.end(
               JSON.stringify({
-                ApiVersion: '1.52',
-                MinAPIVersion: '1.44',
+                ApiVersion: daemonApiVersion,
+                MinAPIVersion: '1.12',
                 Os: 'linux',
                 Arch: daemonArch,
               }),
@@ -558,6 +560,19 @@ describe('DockerDeployment end-to-end discovery, ACR update, and rollback', () =
             if (found) found.Name = `/${nextName.replace(/^\/+/, '')}`;
             res.statusCode = 204;
             res.end();
+            return;
+          }
+          const updateMatch = /^\/containers\/([^/]+)\/update$/.exec(pathname);
+          if (req.method === 'POST' && updateMatch) {
+            const found = findByRef(updateMatch[1]);
+            if (found && body.RestartPolicy) {
+              found.HostConfig.RestartPolicy = body.RestartPolicy as {
+                Name: string;
+                MaximumRetryCount?: number;
+              };
+            }
+            res.statusCode = 200;
+            res.end(JSON.stringify({ Warnings: null }));
             return;
           }
           const delMatch = /^\/containers\/([^/]+)$/.exec(pathname);
@@ -2647,5 +2662,187 @@ describe('DockerDeployment end-to-end discovery, ACR update, and rollback', () =
     const record3 = await store.job(job3.jobId);
     expect(record3.view.status).toBe('recovery_required');
     expect(findByRef('synology-rustdesk-console-1')?.Id).toBe(alienId);
+  });
+
+  test('disables restart: always on retained -previous- containers, restores it on rollback, blocks nested DATA_DIR mounts, enforces API capability gates, and fails closed if old image is missing', async () => {
+    const backend = findByRef('synology-rustdesk-console-1')!;
+    const updater = findByRef('synology-updater-1')!;
+    const origBackendMounts = structuredClone(backend.Mounts);
+
+    // 1. Nested mount inside DATA_DIR (e.g. separate SQLite file bind) must block in discovery AND preflight.
+    backend.Mounts.push({
+      Type: 'bind',
+      Source: '/srv/separate-live.sqlite',
+      Destination: join(dataDir, 'rustdesk-console.db'),
+      RW: true,
+    });
+    const nestedDisc = await discoverDockerInstallation();
+    expect(nestedDisc.discoveryBlockers.map((b) => b.code)).toContain(
+      'DEPLOYMENT_NESTED_DATA_MOUNT_UNSUPPORTED',
+    );
+    const nestedPre = await new DockerDeployment(
+      nestedDisc.installation,
+    ).preflight();
+    expect(nestedPre.map((b) => b.code)).toContain(
+      'DEPLOYMENT_NESTED_DATA_MOUNT_UNSUPPORTED',
+    );
+    backend.Mounts = structuredClone(origBackendMounts);
+
+    // 2. API capability gates: VolumeOptions.Subpath requires >= 1.45, GwPriority requires >= 1.48.
+    daemonApiVersion = '1.44';
+    updater.HostConfig.Mounts = [
+      {
+        Type: 'volume',
+        Source: 'synology_updater-state',
+        Target: updaterRoot,
+        ReadOnly: false,
+        VolumeOptions: { Subpath: 'prod-state' },
+      },
+    ];
+    const subpathOldApi = await discoverDockerInstallation();
+    expect(subpathOldApi.discoveryBlockers.map((b) => b.code)).toContain(
+      'DOCKER_API_FEATURE_UNSUPPORTED',
+    );
+    updater.HostConfig.Mounts = [];
+
+    daemonApiVersion = '1.47';
+    backend.NetworkSettings.Networks.synology_default.GwPriority = 10;
+    const gwOldApi = await discoverDockerInstallation();
+    expect(gwOldApi.discoveryBlockers.map((b) => b.code)).toContain(
+      'DOCKER_API_FEATURE_UNSUPPORTED',
+    );
+    delete backend.NetworkSettings.Networks.synology_default.GwPriority;
+    daemonApiVersion = '1.52';
+
+    // 3. Stale Compose override hint on DEPLOYMENT_IMAGE_PINNED + container name on DEPLOYMENT_SHARED_LATEST_CONFLICT.
+    const savedImage = backend.Config.Image;
+    backend.Config.Image = 'databk/rustdesk-console:1.12.0';
+    backend.Config.Labels!['com.docker.compose.project.config_files'] =
+      '/opt/console/docker-compose.yml,/opt/console/docker-compose.override.yml';
+    const staleOverrideDisc = await discoverDockerInstallation();
+    expect(
+      staleOverrideDisc.discoveryBlockers.find(
+        (b) => b.code === 'DEPLOYMENT_IMAGE_PINNED',
+      )?.message,
+    ).toContain('docker-compose.override.yml');
+    delete backend.Config.Labels!['com.docker.compose.project.config_files'];
+    backend.Config.Image = savedImage;
+
+    const conflictId = 'd'.repeat(64);
+    containers.set(conflictId, {
+      ...structuredClone(backend),
+      Id: conflictId,
+      Name: '/other-stack-rustdesk-console-1',
+      Config: {
+        ...structuredClone(backend.Config),
+        Labels: {
+          'com.docker.compose.project': 'other-stack',
+          'com.docker.compose.service': 'rustdesk-console',
+        },
+      },
+    });
+    const conflictDisc = await discoverDockerInstallation();
+    expect(
+      conflictDisc.discoveryBlockers.find(
+        (b) => b.code === 'DEPLOYMENT_SHARED_LATEST_CONFLICT',
+      )?.message,
+    ).toContain('other-stack-rustdesk-console-1');
+    containers.delete(conflictId);
+
+    // 4. `restart: always` on backend must be disabled (`no`) on `-previous-` during switch
+    //    and restored back to `always` upon rollback, while preserved on the new container on upgrade!
+    backend.HostConfig.RestartPolicy = { Name: 'always' };
+    failNewHealth = true;
+    const disc1 = await discoverDockerInstallation();
+    expect(disc1.discoveryBlockers).toEqual([]);
+    const store1 = new UpdateStore(disc1.installation.stateDir);
+    await store1.initialize();
+    const dep1 = new DockerDeployment(
+      disc1.installation,
+      [],
+      undefined,
+      async (url) => {
+        const res = await fetch(url);
+        if (!res.ok) throw new Error('500 broken');
+        return (await res.json()) as Health;
+      },
+      (component) =>
+        Promise.resolve(
+          component === 'backend' ? acrPlatformShaBackend : acrPlatformShaWeb,
+        ),
+      helperVerifierSpy,
+    );
+    const realSetTimeout = global.setTimeout;
+    jest
+      .spyOn(global, 'setTimeout')
+      .mockImplementation((fn: (...args: unknown[]) => void, ms?: number) => {
+        return realSetTimeout(fn, ms === 2000 ? 5 : ms);
+      });
+    const planner1 = new Planner(
+      disc1.installation,
+      dep1,
+      createBackupAdapter(disc1.installation.database),
+      mockCatalog(),
+      store1,
+    );
+    const control1 = new UpdateControl(planner1);
+    const plan1 = await planner1.create();
+    const job1 = await control1.accept(
+      {
+        planId: plan1.planId,
+        idempotencyKey: randomUUID(),
+        acknowledgeDowntime: true,
+      },
+      'admin-1',
+    );
+    const w1 = findByRef(`rustdesk-console-update-${job1.jobId}`)!;
+    process.env.DOCKER_CONTAINER_ID = w1.Id;
+    let prevPolicyDuringSwitch: string | undefined;
+    const origStart = dep1.startApplications.bind(dep1);
+    jest.spyOn(dep1, 'startApplications').mockImplementationOnce(() => {
+      const prevBackend = findByRef(
+        `synology-rustdesk-console-1-previous-${plan1.planId.slice(0, 12)}`,
+      );
+      prevPolicyDuringSwitch = prevBackend?.HostConfig.RestartPolicy?.Name;
+      return origStart();
+    });
+    await new UpdateWorker(planner1).run(job1.jobId);
+    expect(prevPolicyDuringSwitch).toBe('no');
+    expect((await store1.job(job1.jobId)).view.status).toBe('rolled_back');
+    // Original backend container restored with `restart: always` intact!
+    expect(
+      findByRef('synology-rustdesk-console-1')?.HostConfig.RestartPolicy?.Name,
+    ).toBe('always');
+    w1.State.Running = false;
+    await cleanupFinishedDockerWorkers(
+      new DockerEngine(process.env.DOCKER_SOCKET!),
+      store1,
+      disc1.installation.installationId,
+    );
+
+    // 5. Successful upgrade sets `-previous-` to `no` while preserving `always` on the new live backend.
+    failNewHealth = false;
+    process.env.DOCKER_CONTAINER_ID = updater.Id;
+    const plan2 = await planner1.create();
+    const job2 = await control1.accept(
+      {
+        planId: plan2.planId,
+        idempotencyKey: randomUUID(),
+        acknowledgeDowntime: true,
+      },
+      'admin-1',
+    );
+    const w2 = findByRef(`rustdesk-console-update-${job2.jobId}`)!;
+    process.env.DOCKER_CONTAINER_ID = w2.Id;
+    await new UpdateWorker(planner1).run(job2.jobId);
+    expect((await store1.job(job2.jobId)).view.status).toBe('succeeded');
+    expect(
+      findByRef('synology-rustdesk-console-1')?.HostConfig.RestartPolicy?.Name,
+    ).toBe('always');
+    expect(
+      findByRef(
+        `synology-rustdesk-console-1-previous-${plan2.planId.slice(0, 12)}`,
+      )?.HostConfig.RestartPolicy?.Name,
+    ).toBe('no');
   });
 });

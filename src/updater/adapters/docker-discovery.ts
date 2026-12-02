@@ -18,6 +18,7 @@ import {
   DockerEngine,
   hasDynamicPublishedPorts,
   parseOfficialImage,
+  validateContainerApiCompatibility,
 } from './docker-engine';
 import {
   detectLegacyOverrideFile,
@@ -263,9 +264,10 @@ function validateContainerContracts(params: {
   control: DockerContainer;
   backend: DockerContainer | null;
   web: DockerContainer | null;
+  apiVersion: string;
   discoveryBlockers: Blocker[];
 }): void {
-  const { control, backend, web, discoveryBlockers } = params;
+  const { control, backend, web, apiVersion, discoveryBlockers } = params;
   const managed: readonly [DockerContainer | null, Component, string][] = [
     [control, 'backend', 'updater'],
     [backend, 'backend', 'backend'],
@@ -273,6 +275,16 @@ function validateContainerContracts(params: {
   ];
   for (const [container, role, label] of managed) {
     if (!container) continue;
+    const apiIncompat = validateContainerApiCompatibility(
+      container,
+      apiVersion,
+    );
+    if (apiIncompat) {
+      discoveryBlockers.push({
+        code: 'DOCKER_API_FEATURE_UNSUPPORTED',
+        message: `The ${label} container configuration is incompatible with the host Docker daemon: ${apiIncompat}`,
+      });
+    }
     const orchestrator = detectUnsupportedOrchestrator(container);
     if (orchestrator) {
       discoveryBlockers.push({
@@ -689,7 +701,9 @@ export async function discoverDockerInstallation(
 
   let daemonInfo: { OSType: string; Architecture?: string };
   let self: DockerContainer;
+  let apiVersion: string;
   try {
+    apiVersion = await engine.apiVersion();
     daemonInfo = await engine.info();
     self = await engine.inspect(
       options?.selfContainerId ?? detectSelfContainerId(),
@@ -801,6 +815,7 @@ export async function discoverDockerInstallation(
     control,
     backend,
     web,
+    apiVersion,
     discoveryBlockers,
   });
 
