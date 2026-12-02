@@ -36,9 +36,11 @@ import {
 } from './docker-discovery';
 import {
   buildCommittedInstallation,
+  type CreateIntentEntry,
   findDockerSocketMount,
   type ManagedRole,
   type OverrideBackup,
+  parseEnvList,
   type PreparedImageEntry,
   readOptionalJson,
   resolveVerifiedDigestRef,
@@ -49,11 +51,18 @@ import {
   type TagMutation,
 } from './docker-state';
 import {
+  validateBusinessStorageAndFences,
+  validateCrossContainerReferences,
+} from './docker-mounts';
+import {
   collectLatestTagTargets,
   detectSelfContainerId,
   detectUnsupportedOrchestrator,
+  INSTALLATION_LABEL,
+  MANAGED_ROLE_LABEL,
   resolvePeerHttpOrigin,
   TRACKS_LATEST_LABEL,
+  UPDATE_PLAN_LABEL,
   validateDeploymentDefinitionSync,
 } from './docker-topology';
 import {
@@ -211,6 +220,58 @@ export class DockerDeployment implements DeploymentAdapter {
     }
   }
 
+  private async claimUncertainCreatedContainer(params: {
+    role: ManagedRole;
+    planId: string;
+    liveName: string;
+    origDocker?: NonNullable<Installation['docker']>;
+    createdIds: Partial<Record<ManagedRole, string>>;
+    candidate?: DockerContainer | null;
+  }): Promise<string | undefined> {
+    const { role, planId, liveName, origDocker, createdIds, candidate } =
+      params;
+    const intents = await readOptionalJson<
+      Partial<Record<ManagedRole, CreateIntentEntry>>
+    >(this.planStatePath('docker-create-intent', planId), {});
+    const intent = intents[role];
+    if (
+      !intent ||
+      intent.installationId !== this.installation.installationId ||
+      intent.planId !== planId ||
+      intent.role !== role ||
+      intent.liveName !== liveName
+    ) {
+      return undefined;
+    }
+    const recordedOrigId = this.roleRecordedIds(
+      role,
+      origDocker ?? this.settings,
+    ).id;
+    if (recordedOrigId && intent.originalId !== recordedOrigId) {
+      return undefined;
+    }
+    const previous = await this.engine.find(intent.prevName);
+    if (!previous || previous.Id !== intent.originalId) {
+      return undefined;
+    }
+    const live = candidate ?? (await this.engine.find(liveName));
+    if (!live || live.Id === previous.Id) {
+      return undefined;
+    }
+    const labels = live.Config.Labels ?? {};
+    if (
+      labels[INSTALLATION_LABEL] !== intent.installationId ||
+      labels[UPDATE_PLAN_LABEL] !== intent.planId ||
+      labels[MANAGED_ROLE_LABEL] !== role ||
+      live.Image !== intent.expectedImageId
+    ) {
+      return undefined;
+    }
+    createdIds[role] = live.Id;
+    await atomicWrite(this.planStatePath('docker-created', planId), createdIds);
+    return live.Id;
+  }
+
   private async replaceManagedContainer(params: {
     role: ManagedRole;
     planId: string;
@@ -261,10 +322,14 @@ export class DockerDeployment implements DeploymentAdapter {
       nextImageRef,
       {
         nextImageId: verifiedImageId,
-        extraLabels:
-          !this.settings.overrideFile && this.tracksLatestTag(role)
+        extraLabels: {
+          [INSTALLATION_LABEL]: this.installation.installationId,
+          [UPDATE_PLAN_LABEL]: planId,
+          [MANAGED_ROLE_LABEL]: role,
+          ...(!this.settings.overrideFile && this.tracksLatestTag(role)
             ? { [TRACKS_LATEST_LABEL]: source.repository }
-            : undefined,
+            : {}),
+        },
       },
     );
 
@@ -276,10 +341,39 @@ export class DockerDeployment implements DeploymentAdapter {
         `The backup ${role} container name is already occupied by an unrelated container.`,
       );
     }
+    // Persist creation intent BEFORE renaming/creating so response loss or a
+    // crash before `docker-created` is written remains durably recoverable.
+    const createIntents = await readOptionalJson<
+      Partial<Record<ManagedRole, CreateIntentEntry>>
+    >(this.planStatePath('docker-create-intent', planId), {});
+    createIntents[role] = {
+      installationId: this.installation.installationId,
+      planId,
+      role,
+      liveName,
+      prevName,
+      originalId: current.Id,
+      expectedImageId: verifiedImageId,
+    };
+    await atomicWrite(
+      this.planStatePath('docker-create-intent', planId),
+      createIntents,
+    );
     // Rename BEFORE detaching networks so `restoreDeployment` always finds `prevName`.
     await this.engine.rename(current.Id, prevName);
     await this.engine.detachNetworks(current);
-    const createdId = await this.engine.create(liveName, createSpec);
+    let createdId: string;
+    try {
+      createdId = await this.engine.create(liveName, createSpec);
+    } catch (createError) {
+      await this.claimUncertainCreatedContainer({
+        role,
+        planId,
+        liveName,
+        createdIds,
+      }).catch(() => undefined);
+      throw createError;
+    }
     createdIds[role] = createdId;
     await atomicWrite(this.planStatePath('docker-created', planId), createdIds);
     const created = await this.engine.inspect(createdId);
@@ -296,7 +390,7 @@ export class DockerDeployment implements DeploymentAdapter {
     liveName: string;
     planId: string;
     origDocker: NonNullable<Installation['docker']> | undefined;
-    createdId: string | undefined;
+    createdIds: Partial<Record<ManagedRole, string>>;
     startAfterRestore?: boolean;
   }): Promise<boolean> {
     const {
@@ -304,7 +398,7 @@ export class DockerDeployment implements DeploymentAdapter {
       liveName,
       planId,
       origDocker,
-      createdId,
+      createdIds,
       startAfterRestore = false,
     } = params;
     const prevName = `${liveName}-previous-${planId.slice(0, 12)}`;
@@ -320,8 +414,19 @@ export class DockerDeployment implements DeploymentAdapter {
       }
       const current = await this.engine.find(liveName);
       if (current) {
+        let verifiedCreatedId = createdIds[role];
+        if (verifiedCreatedId !== current.Id) {
+          verifiedCreatedId = await this.claimUncertainCreatedContainer({
+            role,
+            planId,
+            liveName,
+            origDocker,
+            createdIds,
+            candidate: current,
+          });
+        }
         assert(
-          createdId === current.Id,
+          verifiedCreatedId === current.Id,
           'OWNERSHIP_UNCERTAIN',
           `The live ${role} container was not created by this update job and will not be removed.`,
         );
@@ -429,10 +534,56 @@ export class DockerDeployment implements DeploymentAdapter {
         );
       }
       const syncBlockers: Blocker[] = [];
+      if (inspected.updater && inspected.backend) {
+        const backendSource = parseOfficialImage(
+          inspected.backend.Config.Image ?? '',
+          'backend',
+        );
+        const updaterSource = parseOfficialImage(
+          inspected.updater.Config.Image ?? '',
+          'backend',
+        );
+        if (
+          backendSource &&
+          updaterSource &&
+          backendSource.repository !== updaterSource.repository
+        ) {
+          syncBlockers.push({
+            code: 'DEPLOYMENT_REGISTRY_MISMATCH',
+            message: `The updater and rustdesk-console containers use different official image repositories (${updaterSource.repository} vs ${backendSource.repository}). Align both containers to the same official registry before updating.`,
+          });
+        }
+      }
       if (inspected.updater) {
+        const updaterEnv = parseEnvList(inspected.updater.Config.Env);
+        const rawUpdaterSocket = updaterEnv.SYSTEM_UPDATE_SOCKET;
+        validateBusinessStorageAndFences({
+          control: inspected.updater,
+          backend: inspected.backend ?? null,
+          web: inspected.web ?? null,
+          paths: {
+            socketPath: this.settings.socketPath,
+            dataDir: this.installation.dataDir,
+            stateDir: this.installation.stateDir,
+            ipcDir: this.installation.ipcDir,
+            socketFile:
+              rawUpdaterSocket && !rawUpdaterSocket.startsWith('\\\\.\\pipe\\')
+                ? rawUpdaterSocket
+                : join(this.installation.ipcDir, 'control.sock'),
+            maintenanceFile: this.installation.maintenanceFile,
+          },
+          discoveryBlockers: syncBlockers,
+        });
         await validateDeploymentDefinitionSync({
           engine: this.engine,
           installation: this.installation,
+          control: inspected.updater,
+          backend: inspected.backend ?? null,
+          web: inspected.web ?? null,
+          discoveryBlockers: syncBlockers,
+        });
+        await validateCrossContainerReferences({
+          engine: this.engine,
           control: inspected.updater,
           backend: inspected.backend ?? null,
           web: inspected.web ?? null,
@@ -514,6 +665,17 @@ export class DockerDeployment implements DeploymentAdapter {
           (id): id is string => Boolean(id),
         ),
       );
+      if (activeJob && !allowedIds.has(existing.Id)) {
+        const claimed = await this.claimUncertainCreatedContainer({
+          role,
+          planId: activeJob.plan.view.planId,
+          liveName: this.roleContainerName(role),
+          origDocker: activeJob.originalInstallation.docker,
+          createdIds,
+          candidate: existing,
+        });
+        if (claimed) allowedIds.add(claimed);
+      }
       if (allowedIds.size > 0) {
         assert(
           allowedIds.has(existing.Id),
@@ -647,6 +809,21 @@ export class DockerDeployment implements DeploymentAdapter {
       (c) => c.component === 'backend' && c.action === 'update',
     );
     if (backendUpdated) {
+      const backendSource = parseOfficialImage(
+        this.roleConfiguredImage('backend'),
+        'backend',
+      );
+      const updaterSource = parseOfficialImage(
+        this.roleConfiguredImage('updater'),
+        'backend',
+      );
+      assert(
+        backendSource &&
+          updaterSource &&
+          backendSource.repository === updaterSource.repository,
+        'DEPLOYMENT_REGISTRY_MISMATCH',
+        'The updater and rustdesk-console containers must use the same official image repository.',
+      );
       const prepared = await readOptionalJson<
         Partial<Record<Component, PreparedImageEntry>>
       >(this.planStatePath('docker-prepared', plan.view.planId), {});
@@ -700,7 +877,7 @@ export class DockerDeployment implements DeploymentAdapter {
         liveName: this.roleContainerName(component),
         planId,
         origDocker,
-        createdId: createdIds[component],
+        createdIds,
       });
     }
 
@@ -717,7 +894,7 @@ export class DockerDeployment implements DeploymentAdapter {
         liveName: origDocker.updaterName,
         planId,
         origDocker,
-        createdId: createdIds.updater,
+        createdIds,
         startAfterRestore: true,
       });
       if (restoredFromBackup || Boolean(record.operations.helper)) {

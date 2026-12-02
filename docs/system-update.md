@@ -54,8 +54,9 @@ When the `updater` profile is enabled:
 3. Official images on Docker Hub (`databk/...`), GitHub Container Registry
    (`ghcr.io/databk/...`), and Alibaba Cloud ACR
    (`crpi-8wc5qc1w5xy96oh3.cn-hangzhou.personal.cr.aliyuncs.com/databk/...`)
-   are supported automatically, pulling by verified SHA-256 digest from
-   whichever official registry each running container uses. Air-gapped hosts and
+   are supported automatically, pulling by verified SHA-256 digest from the
+   official registry used by each running container (`rustdesk-console` and
+   `updater` must use the same official repository). Air-gapped hosts and
    private registries are outside online update support and must use manual
    updates.
 4. During switching, the helper stops `web` and `backend`, backs up SQLite (via
@@ -70,26 +71,44 @@ When the `updater` profile is enabled:
    up finished helper containers on completion (or rolls back containers,
    `:latest` tags, and data on failure).
 
-Because the `updater` profile intentionally does not mount host Compose files or
+Because the `updater` profile manages live container runtime state and
+intentionally does not mount or rewrite external declarative Compose files or
 orchestrator databases (such as Portainer or Synology Container Manager),
 managed updates enforce the following preflight requirements:
 
 - `rustdesk-console`, `rustdesk-console-web`, and `updater` must track `:latest`
-  as the sole deployment using that official repository on the Docker host.
+  as the sole deployment using that official repository on the Docker host, and
+  `rustdesk-console` and `updater` must use the same official registry.
   Deployments that pin explicit version tags or digests (for example, `:1.12.2`
   or `@sha256:...`) without a managed Compose override file, or multiple Console
   stacks sharing the same official `:latest` repository on one host, are blocked
-  in preflight so a later `docker compose up -d` or Portainer redeploy cannot
-  silently downgrade back to an older definition. Update pinned tags/digests (or
-  stacks managed with external `--pull always` / GitOps workflows) directly in
-  your Compose or orchestrator configuration.
+  in preflight because the updater cannot update external declarative version
+  definitions. On commit, updating local `:latest` tags prevents version
+  regression **only when subsequent container recreation reuses the synchronized
+  local image cache**; external pulls (such as `docker compose pull`,
+  `--pull always`, Compose `pull_policy` rules, or image pruning), host
+  migration, and GitOps / orchestrator redeploys are outside that cache
+  guarantee and should update the declarative configuration directly.
+- `rustdesk-console` must set `SYSTEM_UPDATE_MAINTENANCE_FILE` and mount the
+  exact same `updater-maintenance` and `updater-ipc` storage sources as
+  `updater`, both **read-only** (`:ro`). Neither `rustdesk-console` nor
+  `rustdesk-console-web` may mount `updater-state` (or any path/subpath
+  overlapping it) or `/var/run/docker.sock`.
 - Published host ports must be fixed (ephemeral/dynamic published ports such as
   `-P` or `HostPort: ""` are blocked in preflight so container recreation cannot
   silently change exposed host ports).
-- Managed containers must not use `AutoRemove` (`--rm`); preflight blocks
-  `AutoRemove` containers before stopping any service.
-- Standalone Docker Engine / Docker Compose is required; Docker Swarm,
-  Kubernetes, and Nomad workloads are blocked in preflight.
+- Managed containers must not use `AutoRemove` (`--rm`); both preflight and
+  pre-shutdown checks block `AutoRemove` containers before stopping any service.
+- Standalone Linux Docker Engine (API `1.41` or newer, negotiated automatically
+  via `/version`) / Docker Compose is required; Docker Swarm, Kubernetes, and
+  Nomad workloads, as well as cross-container references (`network_mode`,
+  `ipc`, `pid` set to `container:...`, or `volumes_from`) targeting replaced
+  managed containers, are blocked in preflight.
+
+Using Docker named volumes (`updater-state`, `updater-ipc`,
+`updater-maintenance`) avoids host long-path issues for the Unix control socket
+in the default template; Linux's Unix domain socket path length limit still
+applies when legacy bind layouts or custom host socket paths are used.
 
 | Path / Volume                                                 | Purpose                                                                     |
 | ------------------------------------------------------------- | --------------------------------------------------------------------------- |
@@ -107,18 +126,21 @@ over `updater-ipc`. Protect `.env`, host mounts, and administrator accounts
 accordingly, or leave the `updater` profile disabled in environments that
 restrict Docker socket access and perform manual updates instead.
 
-Completed Docker update backups are pruned automatically to retain the most
-recent `SYSTEM_UPDATE_BACKUP_RETENTION` successful backups (default `3`; set `0`
-or `unlimited` to disable automatic pruning). Active jobs and backups belonging
-to `recovery_required`, `failed`, or `rolled_back` jobs are never pruned
-automatically.
+Completed Docker update backups on new `updater`-profile installations are
+pruned automatically to retain the most recent `SYSTEM_UPDATE_BACKUP_RETENTION`
+successful backups (default `3`; set `0` or `unlimited` to disable automatic
+pruning). Legacy `1.12.x` Compose layouts preserve their original unlimited
+(`0`) behavior unless `SYSTEM_UPDATE_BACKUP_RETENTION` is explicitly set. Active
+jobs and backups belonging to `recovery_required`, `failed`, or `rolled_back`
+jobs are never pruned automatically.
 
 ### Existing 3-container Compose installations (`1.12.x`)
 
 Existing deployments using the older 3-container `docker-compose.yml`
 (`rustdesk-console`, `rustdesk-console-web`, and `updater` with
 `CONSOLE_INSTALL_DIR` and `docker-compose.override.yml`) do **not** need to edit
-their Compose configuration to keep using WebUI one-click updates:
+their Compose configuration, and in-flight `1.12.x` job supervision is not
+interrupted during handover (upgrades still incur planned application downtime):
 
 - Upgrading from `1.12.x` completes with the original `1.12.x` worker while the
   new `updater` container provides handover compatibility on `control.sock`.
@@ -242,19 +264,32 @@ a durable commit decision. After `commit_decided` or `restore_decided`, recovery
 never replays an old snapshot over newly accepted writes.
 
 An unprovable recovery remains `recovery_required` with maintenance active. On
-Linux, run `sudo rustdesk-console-recover JOB_UUID`; on Docker (`updater`
-profile), run the recorded immutable backend image with `/data`, the project's
-`updater-state`, `updater-ipc`, and `updater-maintenance` volumes (typically
-`<project>_updater-state`, `<project>_updater-ipc`, and
-`<project>_updater-maintenance` — verify with `docker volume ls`), and
-`/var/run/docker.sock` mounted, plus
-`-e SYSTEM_UPDATE_STATE_DIR=/var/lib/rustdesk-console-updater/state --system-update-mode=recover --job-id=JOB_UUID`.
+Linux, run `sudo rustdesk-console-recover JOB_UUID`. On Docker (`updater`
+profile), confirm the Compose project volume names (`docker volume ls`) and run
+the recorded immutable backend image with all required mounts and environment
+variables (quote paths containing spaces):
+
+```bash
+docker run --rm \
+  -v /var/run/docker.sock:/var/run/docker.sock \
+  -v "$(pwd)/data:/data" \
+  -v '<project>_updater-state:/var/lib/rustdesk-console-updater' \
+  -v '<project>_updater-ipc:/run/rustdesk-console-updater' \
+  -v '<project>_updater-maintenance:/var/lib/rustdesk-console-maintenance' \
+  -e SYSTEM_UPDATE_STATE_DIR=/var/lib/rustdesk-console-updater/state \
+  -e SYSTEM_UPDATE_IPC_DIR=/run/rustdesk-console-updater \
+  -e SYSTEM_UPDATE_MAINTENANCE_FILE=/var/lib/rustdesk-console-maintenance/maintenance.json \
+  -e DATA_DIR=/data \
+  '<recorded-backend-image-digest>' \
+  --system-update-mode=recover --job-id='<JOB_UUID>'
+```
+
 For a legacy `1.12.x` compatibility deployment, mount
-`-v ${CONSOLE_INSTALL_DIR}:${CONSOLE_INSTALL_DIR}` and `/var/run/docker.sock`
-with `-e SYSTEM_UPDATE_STATE_DIR=${CONSOLE_INSTALL_DIR}/updater-state --system-update-mode=recover --job-id=JOB_UUID`.
+`-v "${CONSOLE_INSTALL_DIR}:${CONSOLE_INSTALL_DIR}"` and `/var/run/docker.sock`
+with `-e "SYSTEM_UPDATE_STATE_DIR=${CONSOLE_INSTALL_DIR}/updater-state" --system-update-mode=recover --job-id="<JOB_UUID>"`.
 If the installation uses a custom Docker socket path instead of
-`/var/run/docker.sock`, mount that socket at its in-container path or pass
-`-e DOCKER_SOCKET=<in-container-socket-path>`.
+`/var/run/docker.sock`, mount that socket at its in-container path and pass
+`-e "DOCKER_SOCKET=<in-container-socket-path>"`.
 Inspect the private journal and retained backup if automatic recovery refuses.
 Do not start another job, delete locks, clear maintenance or replace data to hide
 an unresolved state.
@@ -269,11 +304,13 @@ use the normal protected recovery path; estimates do not reserve space.
 
 On Linux systemd installations, current releases, backups and unresolved recovery
 materials are retained and not automatically pruned. On Docker installations
-using the Docker Engine updater, older backups from completed (`succeeded`) jobs
+using the new `updater` profile, older backups from completed (`succeeded`) jobs
 beyond `SYSTEM_UPDATE_BACKUP_RETENTION` (default `3`) are pruned automatically,
-while active jobs and unresolved recovery materials (`recovery_required`,
-`failed`, `rolled_back`) are always retained. Remove retained materials manually
-only after confirming that no active or unresolved job needs them.
+while legacy `1.12.x` layouts retain unlimited backups unless
+`SYSTEM_UPDATE_BACKUP_RETENTION` is explicitly configured; active jobs and
+unresolved recovery materials (`recovery_required`, `failed`, `rolled_back`) are
+always retained. Remove retained materials manually only after confirming that
+no active or unresolved job needs them.
 
 Maintainers supply a tested `peer_version_range` on release dispatch. Docker and
 native bundles share a fixed version and source commit. `update-manifest.json` is

@@ -328,7 +328,11 @@ export async function cleanupFinishedDockerWorkers(
   store: UpdateStore,
   installationId: string,
   cleanedJobs?: Set<string>,
-  options?: { retentionCount?: number; log?: (line: string) => void },
+  options?: {
+    retentionCount?: number;
+    defaultRetentionCount?: number;
+    log?: (line: string) => void;
+  },
 ): Promise<void> {
   const jobs = await store.jobs();
   for (const record of jobs) {
@@ -378,6 +382,7 @@ export async function cleanupFinishedDockerWorkers(
       }
       for (const fileName of [
         `docker-prepared-${planPrefix}.json`,
+        `docker-create-intent-${planPrefix}.json`,
         `docker-created-${planPrefix}.json`,
         `docker-tags-${planPrefix}.json`,
         `docker-override-${planPrefix}.json`,
@@ -396,7 +401,12 @@ export async function cleanupFinishedDockerWorkers(
   await pruneRetainedBackups({
     stateDir: store.root,
     jobs,
-    retentionCount: options?.retentionCount ?? resolveBackupRetentionCount(),
+    retentionCount:
+      options?.retentionCount ??
+      resolveBackupRetentionCount(
+        process.env.SYSTEM_UPDATE_BACKUP_RETENTION,
+        options?.defaultRetentionCount,
+      ),
     log: options?.log,
   });
 }

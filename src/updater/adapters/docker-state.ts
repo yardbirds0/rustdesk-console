@@ -37,19 +37,30 @@ export interface PreparedImageEntry {
   imageRef?: string;
 }
 
+export interface CreateIntentEntry {
+  installationId: string;
+  planId: string;
+  role: ManagedRole;
+  liveName: string;
+  prevName: string;
+  originalId: string;
+  expectedImageId: string;
+}
+
 const DEFAULT_BACKUP_RETENTION = 3;
 
 export function resolveBackupRetentionCount(
   raw = process.env.SYSTEM_UPDATE_BACKUP_RETENTION,
+  defaultCount = DEFAULT_BACKUP_RETENTION,
 ): number {
-  if (raw === undefined || raw.trim() === '') return DEFAULT_BACKUP_RETENTION;
+  if (raw === undefined || raw.trim() === '') return defaultCount;
   const trimmed = raw.trim().toLowerCase();
   if (trimmed === '0' || trimmed === 'unlimited') return 0;
   if (/^\d+$/.test(trimmed)) {
     const parsed = Number(trimmed);
     if (Number.isSafeInteger(parsed) && parsed >= 1) return parsed;
   }
-  return DEFAULT_BACKUP_RETENTION;
+  return defaultCount;
 }
 
 /**
@@ -448,6 +459,17 @@ export async function syncManagedOverride(params: {
   const backendChanged = plan.view.components.some(
     (c) => c.component === 'backend' && c.action === 'update',
   );
+  if (backendChanged && settings.updaterImage) {
+    const backendSource = parseOfficialImage(settings.backendImage, 'backend');
+    const updaterSource = parseOfficialImage(settings.updaterImage, 'backend');
+    assert(
+      !backendSource ||
+        !updaterSource ||
+        backendSource.repository === updaterSource.repository,
+      'DEPLOYMENT_REGISTRY_MISMATCH',
+      'The updater and rustdesk-console containers must use the same official image repository.',
+    );
+  }
   const updaterOverride = backendChanged
     ? backendOverride
     : updater.Config.Image?.includes('@sha256:')
