@@ -185,20 +185,41 @@ export function stripLeadingSlash(name: string): string {
 export function findCoveringMount(
   mounts: DockerContainer['Mounts'] = [],
   targetPath: string,
+  hostTmpfs?: Record<string, string> | null,
 ): DockerContainer['Mounts'][number] | undefined {
   const target = normalizePosixPath(targetPath);
   let best: DockerContainer['Mounts'][number] | undefined;
   let bestLen = 0;
-  for (const mount of mounts) {
-    if (!['bind', 'volume'].includes(mount.Type)) continue;
+  const consider = (mount: DockerContainer['Mounts'][number]) => {
     const dest = normalizePosixPath(mount.Destination);
-    if (dest === '/') continue;
+    if (dest === '/') return;
     if (target === dest || target.startsWith(`${dest}/`)) {
-      if (dest.length > bestLen) {
+      const isSupported = mount.Type === 'bind' || mount.Type === 'volume';
+      const bestSupported =
+        best !== undefined && (best.Type === 'bind' || best.Type === 'volume');
+      if (
+        dest.length > bestLen ||
+        (dest.length === bestLen && !isSupported && bestSupported)
+      ) {
         best = mount;
         bestLen = dest.length;
       }
     }
+  };
+  for (const mount of mounts) {
+    consider(mount);
+  }
+  for (const tmpfsDest of Object.keys(hostTmpfs ?? {})) {
+    if (!tmpfsDest.trim()) continue;
+    consider({
+      Type: 'tmpfs',
+      Source: '',
+      Destination: tmpfsDest,
+      RW: true,
+    });
+  }
+  if (!best || (best.Type !== 'bind' && best.Type !== 'volume')) {
+    return undefined;
   }
   return best;
 }

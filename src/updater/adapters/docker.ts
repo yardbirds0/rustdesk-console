@@ -68,12 +68,14 @@ import {
 } from './docker-topology';
 import {
   cleanupFinishedDockerWorkers,
+  disarmDockerWorkerRestart,
   isDockerWorkerAlive,
   startDockerWorker,
 } from './docker-worker';
 
 export {
   cleanupFinishedDockerWorkers,
+  disarmDockerWorkerRestart,
   discoverDockerInstallation,
   findDockerSocketMount,
   resolvePeerHttpOrigin,
@@ -310,28 +312,10 @@ export class DockerDeployment implements DeploymentAdapter {
       await this.engine.tagImage(verifiedImageId, source.repository, version);
     }
 
-    const current = await this.engine.inspect(liveName);
+    let current = await this.engine.inspect(liveName);
     this.assertRecordedIdentity(role, current, 'CONFIGURATION_DRIFT');
     const apiVersion = await this.engine.apiVersion();
     const oldImage = await this.engine.image(current.Image);
-    const createSpec = replacementConfig(
-      current,
-      oldImage.Config ?? {},
-      nextImage.Config ?? {},
-      nextImageRef,
-      {
-        nextImageId: verifiedImageId,
-        apiVersion,
-        extraLabels: {
-          [INSTALLATION_LABEL]: this.installation.installationId,
-          [UPDATE_PLAN_LABEL]: planId,
-          [MANAGED_ROLE_LABEL]: role,
-          ...(!this.settings.overrideFile && this.tracksLatestTag(role)
-            ? { [TRACKS_LATEST_LABEL]: source.repository }
-            : {}),
-        },
-      },
-    );
 
     const stalePrev = await this.engine.find(prevName);
     if (stalePrev) {
@@ -366,7 +350,38 @@ export class DockerDeployment implements DeploymentAdapter {
       this.planStatePath('docker-create-intent', planId),
       createIntents,
     );
-    if (stopBeforeRename) await this.engine.stop(current.Id);
+    if (stopBeforeRename) {
+      await this.engine.stop(current.Id);
+      // Re-inspect after stop so endpoint-only static MACs (which remain set
+      // on stopped containers while ephemeral MACs are cleared) are preserved
+      // in both replacementConfig() and rollback originalNetworks.
+      current = await this.engine.inspect(current.Id);
+      createIntents[role].originalNetworks = structuredClone(
+        current.NetworkSettings?.Networks ?? {},
+      );
+      await atomicWrite(
+        this.planStatePath('docker-create-intent', planId),
+        createIntents,
+      );
+    }
+    const createSpec = replacementConfig(
+      current,
+      oldImage.Config ?? {},
+      nextImage.Config ?? {},
+      nextImageRef,
+      {
+        nextImageId: verifiedImageId,
+        apiVersion,
+        extraLabels: {
+          [INSTALLATION_LABEL]: this.installation.installationId,
+          [UPDATE_PLAN_LABEL]: planId,
+          [MANAGED_ROLE_LABEL]: role,
+          ...(!this.settings.overrideFile && this.tracksLatestTag(role)
+            ? { [TRACKS_LATEST_LABEL]: source.repository }
+            : {}),
+        },
+      },
+    );
     // Disable automatic restart on the retained `-previous-` container so a
     // daemon or host reboot cannot revive `restart: always` containers alongside
     // the new deployment; rollback restores `originalRestartPolicy`.

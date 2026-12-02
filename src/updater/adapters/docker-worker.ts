@@ -70,13 +70,21 @@ function buildWorkerSpec(params: {
     'DOCKER_SOCKET_MOUNT_MISSING',
     'Cannot spawn update worker without a mounted Docker socket on the updater container.',
   );
-  const dataMount = findCoveringMount(mounts, installation.dataDir);
+  const dataMount = findCoveringMount(
+    mounts,
+    installation.dataDir,
+    referenceControl.HostConfig?.Tmpfs,
+  );
   assert(
     dataMount,
     'DATA_DIR_EPHEMERAL',
     'Cannot spawn update worker without a persistent data mount.',
   );
-  const stateMount = findCoveringMount(mounts, installation.stateDir);
+  const stateMount = findCoveringMount(
+    mounts,
+    installation.stateDir,
+    referenceControl.HostConfig?.Tmpfs,
+  );
   assert(
     stateMount && stateMount.RW,
     'DEPLOYMENT_UPDATER_STATE_UNMOUNTED',
@@ -159,7 +167,10 @@ function buildWorkerSpec(params: {
     },
     HostConfig: {
       Mounts: workerMounts,
-      RestartPolicy: { Name: 'on-failure', MaximumRetryCount: 10 },
+      // Use `unless-stopped` so an active worker resumes automatically even if
+      // the host/Docker daemon reboots during the updater self-replacement
+      // window; entrypoint disarms the policy to `no` on terminal/recovery exit.
+      RestartPolicy: { Name: 'unless-stopped' },
       ...(hc?.ExtraHosts?.length
         ? { ExtraHosts: structuredClone(hc.ExtraHosts) }
         : {}),
@@ -270,6 +281,9 @@ export async function startDockerWorker(params: {
       !(await isDockerWorkerAlive(engine, installation.installationId, jobId))
     ) {
       await ensureWorkerNetworks(existing);
+      await engine.updateRestartPolicy(existing.Id, {
+        Name: 'unless-stopped',
+      });
       await engine.start(existing.Id);
     }
     return;
@@ -309,6 +323,9 @@ export async function startDockerWorker(params: {
     ) {
       if (!raced.State.Running) {
         await ensureWorkerNetworks(raced);
+        await engine.updateRestartPolicy(raced.Id, {
+          Name: 'unless-stopped',
+        });
         await engine.start(raced.Id);
       }
       return;
@@ -316,6 +333,23 @@ export async function startDockerWorker(params: {
     throw error;
   }
   await engine.start(workerId);
+}
+
+export async function disarmDockerWorkerRestart(
+  engine: DockerEngine,
+  installationId: string,
+  jobId: string,
+): Promise<void> {
+  const worker = await engine.find(workerContainerName(jobId));
+  if (!worker) return;
+  if (
+    worker.Config.Labels?.['io.rustdesk-console.update-job'] !== jobId ||
+    worker.Config.Labels?.['io.rustdesk-console.installation'] !==
+      installationId
+  ) {
+    return;
+  }
+  await engine.updateRestartPolicy(worker.Id, { Name: 'no' });
 }
 
 /**
