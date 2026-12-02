@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { promises as fs, readFileSync } from 'node:fs';
 import { createServer, request as httpRequest } from 'node:http';
-import { basename, dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, posix, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const UUID =
@@ -36,6 +36,11 @@ export function legacyWorkerContainerName(record) {
   return `${projectName}-update-${jobId}`;
 }
 
+function shellQuote(value) {
+  if (/^[A-Za-z0-9_./:@=+-]+$/.test(value)) return value;
+  return `'${String(value).replace(/'/g, `'\\''`)}'`;
+}
+
 export function buildLegacyRecoveryCommand(record, context) {
   const compose = record?.originalInstallation?.compose;
   const jobId = record?.view?.jobId || '<JOB_UUID>';
@@ -43,18 +48,56 @@ export function buildLegacyRecoveryCommand(record, context) {
     typeof compose?.workerImage === 'string' && compose.workerImage.trim()
       ? compose.workerImage.trim()
       : '<original-1.12-image>';
-  const projectDir =
+  const rawProjectDir =
     typeof compose?.projectDirectory === 'string' &&
     compose.projectDirectory.trim()
       ? compose.projectDirectory.trim()
-      : context?.composeRoot || '${CONSOLE_INSTALL_DIR}';
+      : context?.composeRoot || '';
+  const hasConcreteProjectDir = Boolean(rawProjectDir);
+  const projectDir = rawProjectDir || '${CONSOLE_INSTALL_DIR}';
+  const stateDir =
+    typeof record?.originalInstallation?.stateDir === 'string' &&
+    record.originalInstallation.stateDir.trim()
+      ? record.originalInstallation.stateDir.trim()
+      : hasConcreteProjectDir
+        ? posix.join(projectDir, 'updater-state')
+        : '${CONSOLE_INSTALL_DIR}/updater-state';
   const installFile =
     context?.installationFile ||
-    join(
-      record?.originalInstallation?.stateDir || `${projectDir}/updater-state`,
-      'installation.json',
-    );
-  return `docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v ${projectDir}:${projectDir} -e SYSTEM_UPDATE_INSTALLATION=${installFile} ${workerImage} --system-update-mode=recover --job-id=${jobId}`;
+    (stateDir.startsWith('/') || !hasConcreteProjectDir
+      ? posix.join(stateDir, 'installation.json')
+      : join(stateDir, 'installation.json'));
+  const dockerSocket =
+    context?.dockerSocket ||
+    process.env.DOCKER_SOCKET ||
+    '/var/run/docker.sock';
+  const useCustomSocket =
+    dockerSocket.startsWith('/') && dockerSocket !== '/var/run/docker.sock';
+
+  const args = [
+    'docker',
+    'run',
+    '--rm',
+    '-v',
+    shellQuote(`${dockerSocket}:${dockerSocket}`),
+    ...(useCustomSocket
+      ? ['-e', shellQuote(`DOCKER_SOCKET=${dockerSocket}`)]
+      : []),
+    '-v',
+    hasConcreteProjectDir
+      ? shellQuote(`${projectDir}:${projectDir}`)
+      : '"${CONSOLE_INSTALL_DIR}:${CONSOLE_INSTALL_DIR}"',
+    '-e',
+    hasConcreteProjectDir || context?.installationFile
+      ? shellQuote(`SYSTEM_UPDATE_INSTALLATION=${installFile}`)
+      : `"SYSTEM_UPDATE_INSTALLATION=${installFile}"`,
+    workerImage === '<original-1.12-image>'
+      ? workerImage
+      : shellQuote(workerImage),
+    '--system-update-mode=recover',
+    jobId === '<JOB_UUID>' ? `--job-id=${jobId}` : shellQuote(`--job-id=${jobId}`),
+  ];
+  return args.join(' ');
 }
 
 export function buildLegacyRecoveryBlocker(record, context, stalled = false) {

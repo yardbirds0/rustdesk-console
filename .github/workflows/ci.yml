@@ -264,3 +264,13 @@ jobs:
             docker logs console-api || true
             exit 1
           fi
+
+      - name: Setup Node.js for real Docker updater integration tests
+        uses: actions/setup-node@v7
+        with:
+          node-version-file: '.nvmrc'
+
+      - name: Run real Docker updater fault-injection and recovery integration tests
+        env:
+          DOCKER_UPDATER_TEST_IMAGE: databk/rustdesk-console:ci-test
+        run: node --test test/docker-updater/real-docker.integration.mjs
