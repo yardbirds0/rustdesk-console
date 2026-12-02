@@ -2969,4 +2969,56 @@ describe('DockerDeployment end-to-end discovery, ACR update, and rollback', () =
     await dep.startWorker(job.jobId);
     expect(worker.HostConfig.RestartPolicy).toEqual({ Name: 'unless-stopped' });
   });
+
+  it('treats Docker restarting state (Running: true, Status: restarting) as not running in discovery and aborts verify early', async () => {
+    const backend = findByRef('synology-rustdesk-console-1')!;
+    const origState = structuredClone(backend.State);
+    backend.State = { Running: true, Status: 'restarting' };
+    try {
+      const restartingDisc = await discoverDockerInstallation();
+      expect(restartingDisc.discoveryBlockers.map((b) => b.code)).toContain(
+        'DEPLOYMENT_CONTAINER_STOPPED',
+      );
+    } finally {
+      backend.State = origState;
+    }
+
+    const disc = await discoverDockerInstallation();
+    expect(disc.discoveryBlockers).toEqual([]);
+    let healthAttempts = 0;
+    const dep = new DockerDeployment(
+      disc.installation,
+      disc.discoveryBlockers,
+      undefined,
+      () => {
+        healthAttempts += 1;
+        // Simulate a container that briefly appeared `running` during initial
+        // inspect, then crashed into Docker's `restarting` backoff loop.
+        backend.State = { Running: true, Status: 'restarting' };
+        return Promise.reject(new Error('connect ETIMEDOUT'));
+      },
+    );
+    const store = new UpdateStore(disc.installation.stateDir);
+    await store.initialize();
+    const planner = new Planner(
+      disc.installation,
+      dep,
+      createBackupAdapter(disc.installation.database),
+      mockCatalog(),
+      store,
+    );
+    const planView = await planner.create();
+    const persistedPlan = await store.plan(planView.planId);
+
+    try {
+      await expect(dep.verify(persistedPlan, true)).rejects.toMatchObject({
+        code: 'DEPLOYMENT_CONTAINER_STOPPED',
+      });
+      // Aborted after 4 attempts (2 initial + 2 consecutive restarting checks),
+      // well before verifyHealth's 30-attempt ceiling.
+      expect(healthAttempts).toBe(4);
+    } finally {
+      backend.State = origState;
+    }
+  }, 20_000);
 });

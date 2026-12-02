@@ -60,6 +60,7 @@ import {
   detectSelfContainerId,
   detectUnsupportedOrchestrator,
   INSTALLATION_LABEL,
+  isContainerRunning,
   MANAGED_ROLE_LABEL,
   resolvePeerHttpOrigin,
   TRACKS_LATEST_LABEL,
@@ -584,7 +585,7 @@ export class DockerDeployment implements DeploymentAdapter {
           `The ${role} container uses dynamically allocated host ports. Switch to fixed host port bindings before using automatic updates.`,
         );
         assert(
-          container.State.Running,
+          isContainerRunning(container),
           'DEPLOYMENT_CONTAINER_STOPPED',
           `The ${role} container must be running before starting an update.`,
         );
@@ -816,13 +817,13 @@ export class DockerDeployment implements DeploymentAdapter {
     let backend = await this.engine.inspect(this.settings.backendName);
     let web = await this.engine.inspect(this.settings.webName);
     for (let attempt = 0; attempt < 10; attempt++) {
-      if (backend.State.Running && web.State.Running) break;
+      if (isContainerRunning(backend) && isContainerRunning(web)) break;
       await new Promise((r) => setTimeout(r, 1_000));
       backend = await this.engine.inspect(this.settings.backendName);
       web = await this.engine.inspect(this.settings.webName);
     }
     assert(
-      backend.State.Running && web.State.Running,
+      isContainerRunning(backend) && isContainerRunning(web),
       'DEPLOYMENT_CONTAINER_STOPPED',
       'Updated containers failed to stay running.',
     );
@@ -851,7 +852,7 @@ export class DockerDeployment implements DeploymentAdapter {
     let observer = backend;
     try {
       const foundSelf = await this.engine.find(detectSelfContainerId());
-      if (foundSelf?.State.Running) observer = foundSelf;
+      if (foundSelf && isContainerRunning(foundSelf)) observer = foundSelf;
     } catch {
       observer = backend;
     }
@@ -861,7 +862,26 @@ export class DockerDeployment implements DeploymentAdapter {
       backendHealthUrl: `${resolvePeerHttpOrigin(observer, backend, 3000)}/api/system-update/health`,
       webHealthUrl: `${resolvePeerHttpOrigin(observer, web, 80)}/system-update-health.json`,
     };
-    await verifyHealth(liveInstallation, targets, this.health);
+    let consecutiveStopped = 0;
+    await verifyHealth(liveInstallation, targets, this.health, {
+      checkLiveness: async (attempt) => {
+        if (attempt < 2) return;
+        const [liveBackend, liveWeb] = await Promise.all([
+          this.engine.inspect(this.settings.backendName),
+          this.engine.inspect(this.settings.webName),
+        ]);
+        if (isContainerRunning(liveBackend) && isContainerRunning(liveWeb)) {
+          consecutiveStopped = 0;
+          return;
+        }
+        consecutiveStopped += 1;
+        assert(
+          consecutiveStopped < 2,
+          'DEPLOYMENT_CONTAINER_STOPPED',
+          'Updated containers failed to stay running.',
+        );
+      },
+    });
   }
 
   async updateHelper(plan: PersistedPlan): Promise<void> {

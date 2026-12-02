@@ -14,6 +14,19 @@ import {
 } from './docker-state';
 export { resolveDataDirInControl } from './docker-mounts';
 
+/**
+ * Docker Engine API reports `State.Running: true` even while a crash-looping
+ * container is in restart backoff (`State.Status === 'restarting'`). Treat
+ * restarting containers as not actively running.
+ */
+export function isContainerRunning(container: DockerContainer): boolean {
+  return (
+    container.State.Running &&
+    container.State.Status !== 'restarting' &&
+    (container.State as { Restarting?: boolean }).Restarting !== true
+  );
+}
+
 export function detectSelfContainerId(
   mountinfoReader: () => string = () =>
     readFileSync('/proc/self/mountinfo', 'utf8'),
