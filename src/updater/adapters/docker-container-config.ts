@@ -30,6 +30,7 @@ export interface DockerMount extends Record<string, unknown> {
 export interface DockerHostConfig extends Record<string, unknown> {
   Mounts?: DockerMount[];
   Binds?: string[];
+  Tmpfs?: Record<string, string> | null;
   Links?: string[] | null;
   VolumesFrom?: string[] | null;
   ExtraHosts?: string[] | null;

@@ -127,7 +127,7 @@ describe('DockerEngine API client and container replacement config', () => {
     );
   });
 
-  test('preserves HostConfig.NetworkMode as the primary network in /containers/create and connects extra networks afterward', async () => {
+  test('submits all endpoints atomically on API >= 1.44 so multi-network static MACs avoid /connect', async () => {
     const engine = await startMockDaemon((req, _body, res) => {
       res.setHeader('Content-Type', 'application/json');
       if (req.url?.includes('/containers/create')) {
@@ -137,19 +137,25 @@ describe('DockerEngine API client and container replacement config', () => {
       }
     });
 
-    const id = await engine.create('console-backend', {
+    const modernId = await engine.create('console-backend', {
       Image: 'databk/rustdesk-console:1.13.0',
       HostConfig: { NetworkMode: 'proj_rustdesk' },
       NetworkingConfig: {
         EndpointsConfig: {
-          proj_default: { Aliases: ['rustdesk-console'] },
-          proj_rustdesk: { Aliases: ['rustdesk-console'] },
+          proj_default: {
+            Aliases: ['rustdesk-console'],
+            MacAddress: '02:42:ac:11:00:10',
+          },
+          proj_rustdesk: {
+            Aliases: ['rustdesk-console'],
+            MacAddress: '02:42:ac:11:00:20',
+          },
         },
       },
     });
 
-    expect(id).toBe('new-container-id');
-    expect(requests).toHaveLength(3);
+    expect(modernId).toBe('new-container-id');
+    expect(requests).toHaveLength(2);
     expect(requests[0].url).toBe('/version');
     expect(requests[1].url).toBe(
       '/v1.52/containers/create?name=console-backend',
@@ -158,7 +164,14 @@ describe('DockerEngine API client and container replacement config', () => {
       HostConfig: { NetworkMode: 'proj_rustdesk' },
       NetworkingConfig: {
         EndpointsConfig: {
-          proj_rustdesk: { Aliases: ['rustdesk-console'] },
+          proj_rustdesk: {
+            Aliases: ['rustdesk-console'],
+            MacAddress: '02:42:ac:11:00:20',
+          },
+          proj_default: {
+            Aliases: ['rustdesk-console'],
+            MacAddress: '02:42:ac:11:00:10',
+          },
         },
       },
     });
@@ -170,11 +183,132 @@ describe('DockerEngine API client and container replacement config', () => {
           }
         ).NetworkingConfig.EndpointsConfig,
       ),
+    ).toEqual(['proj_rustdesk', 'proj_default']);
+  });
+
+  test('falls back to primary-only /containers/create plus /networks/<net>/connect on API < 1.44', async () => {
+    const legacyEngine = await startMockDaemon(
+      (req, _body, res) => {
+        res.setHeader('Content-Type', 'application/json');
+        if (req.url?.includes('/containers/create')) {
+          res.end(JSON.stringify({ Id: 'legacy-container-id' }));
+        } else {
+          res.end(JSON.stringify({}));
+        }
+      },
+      { Version: '24.0.2', ApiVersion: '1.43', MinAPIVersion: '1.12' },
+    );
+
+    const legacyId = await legacyEngine.create('console-backend', {
+      Image: 'databk/rustdesk-console:1.13.0',
+      HostConfig: { NetworkMode: 'proj_rustdesk' },
+      NetworkingConfig: {
+        EndpointsConfig: {
+          proj_default: { Aliases: ['rustdesk-console'] },
+          proj_rustdesk: { Aliases: ['rustdesk-console'] },
+        },
+      },
+    });
+
+    expect(legacyId).toBe('legacy-container-id');
+    expect(requests).toHaveLength(3);
+    expect(requests[1].url).toBe(
+      '/v1.43/containers/create?name=console-backend',
+    );
+    expect(
+      Object.keys(
+        (
+          requests[1].body as {
+            NetworkingConfig: { EndpointsConfig: Record<string, unknown> };
+          }
+        ).NetworkingConfig.EndpointsConfig,
+      ),
     ).toEqual(['proj_rustdesk']);
-    expect(requests[2].url).toBe('/v1.52/networks/proj_default/connect');
+    expect(requests[2].url).toBe('/v1.43/networks/proj_default/connect');
     expect(requests[2].body).toEqual({
-      Container: 'new-container-id',
+      Container: 'legacy-container-id',
       EndpointConfig: { Aliases: ['rustdesk-console'] },
+    });
+  });
+
+  test('restoreNetworks preserves endpoint MacAddress/GwPriority on API >= 1.48 and strips them on API 1.43', async () => {
+    const stoppedContainer: DockerContainer = {
+      Id: 'c1',
+      Name: '/console-backend',
+      Image: 'sha256:old',
+      Config: { Image: 'databk/rustdesk-console:1.12.0' },
+      HostConfig: { NetworkMode: 'proj_default' },
+      State: { Running: false },
+      Mounts: [],
+      NetworkSettings: { Networks: {} },
+    };
+    const savedNets = {
+      proj_default: {
+        Aliases: ['rustdesk-console'],
+        MacAddress: '02:42:ac:11:00:55',
+        GwPriority: 10,
+      },
+    };
+    const restoreModern = await startMockDaemon((req, _body, res) => {
+      res.setHeader('Content-Type', 'application/json');
+      if (req.url?.includes('/containers/c1/json')) {
+        res.end(JSON.stringify(stoppedContainer));
+      } else {
+        res.end(JSON.stringify({}));
+      }
+    });
+    await restoreModern.restoreNetworks(stoppedContainer, savedNets);
+    const modernConnect = requests.find((r) =>
+      r.url.includes('/networks/proj_default/connect'),
+    );
+    expect(modernConnect?.body).toEqual({
+      Container: 'c1',
+      EndpointConfig: {
+        Aliases: ['rustdesk-console'],
+        MacAddress: '02:42:ac:11:00:55',
+        GwPriority: 10,
+      },
+    });
+  });
+
+  test('restoreNetworks omits endpoint MacAddress and GwPriority on older daemons (API 1.43)', async () => {
+    const stoppedContainer: DockerContainer = {
+      Id: 'c1',
+      Name: '/console-backend',
+      Image: 'sha256:old',
+      Config: { Image: 'databk/rustdesk-console:1.12.0' },
+      HostConfig: { NetworkMode: 'proj_default' },
+      State: { Running: false },
+      Mounts: [],
+      NetworkSettings: { Networks: {} },
+    };
+    const savedNets = {
+      proj_default: {
+        Aliases: ['rustdesk-console'],
+        MacAddress: '02:42:ac:11:00:55',
+        GwPriority: 10,
+      },
+    };
+    const restoreLegacy = await startMockDaemon(
+      (req, _body, res) => {
+        res.setHeader('Content-Type', 'application/json');
+        if (req.url?.includes('/containers/c1/json')) {
+          res.end(JSON.stringify(stoppedContainer));
+        } else {
+          res.end(JSON.stringify({}));
+        }
+      },
+      { Version: '24.0.2', ApiVersion: '1.43', MinAPIVersion: '1.12' },
+    );
+    await restoreLegacy.restoreNetworks(stoppedContainer, savedNets);
+    const legacyConnect = requests.find((r) =>
+      r.url.includes('/networks/proj_default/connect'),
+    );
+    expect(legacyConnect?.body).toEqual({
+      Container: 'c1',
+      EndpointConfig: {
+        Aliases: ['rustdesk-console'],
+      },
     });
   });
 

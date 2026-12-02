@@ -655,12 +655,20 @@ export class DockerEngine {
   }
 
   /**
-   * Create a container compatibly across older (Synology DSM API 1.41 / Moby <= 24)
-   * and modern Docker daemons by aligning `HostConfig.NetworkMode` with the
-   * single initial network in `EndpointsConfig`, then attaching remaining
-   * networks via `/networks/<net>/connect`.
+   * Create a container compatibly across older (Synology DSM API 1.41-1.43)
+   * and modern Docker daemons (API >= 1.44):
+   * - On API >= 1.44, submit all network endpoints directly in
+   *   `NetworkingConfig.EndpointsConfig` during `POST /containers/create` so
+   *   per-endpoint static MAC addresses and options are applied atomically
+   *   without relying on `/networks/<net>/connect`.
+   * - On API < 1.44, align `HostConfig.NetworkMode` with the single primary
+   *   network in `EndpointsConfig`, then attach remaining networks via
+   *   `/networks/<net>/connect`.
    */
   async create(name: string, config: DockerCreate): Promise<string> {
+    const negotiatedApi = await this.apiVersion();
+    const supportsMultiEndpointCreate =
+      compareDockerApiVersions(negotiatedApi, API_VERSION_ENDPOINT_MAC) >= 0;
     const payload = structuredClone(config);
     const existingMode = payload.HostConfig?.NetworkMode;
     const specialNetworkMode =
@@ -674,6 +682,7 @@ export class DockerEngine {
         );
 
     let orderedEndpoints = allEndpoints;
+    let deferredEndpoints: [string, DockerEndpoint][] = [];
     if (allEndpoints.length >= 1) {
       let preferredName = existingMode;
       if (
@@ -702,9 +711,16 @@ export class DockerEngine {
         ...payload.HostConfig,
         NetworkMode: firstNet,
       };
-      payload.NetworkingConfig = {
-        EndpointsConfig: { [firstNet]: firstEndpoint },
-      };
+      if (supportsMultiEndpointCreate) {
+        payload.NetworkingConfig = {
+          EndpointsConfig: Object.fromEntries(orderedEndpoints),
+        };
+      } else {
+        payload.NetworkingConfig = {
+          EndpointsConfig: { [firstNet]: firstEndpoint },
+        };
+        deferredEndpoints = orderedEndpoints.slice(1);
+      }
     } else if (specialNetworkMode || payload.NetworkingConfig) {
       delete payload.NetworkingConfig;
     }
@@ -716,7 +732,7 @@ export class DockerEngine {
     );
 
     try {
-      for (const [extraNet, endpoint] of orderedEndpoints.slice(1)) {
+      for (const [extraNet, endpoint] of deferredEndpoints) {
         await this.call(
           'POST',
           `/networks/${encodeURIComponent(extraNet)}/connect`,
@@ -753,6 +769,11 @@ export class DockerEngine {
     container: DockerContainer,
     savedNetworks?: Record<string, DockerEndpoint> | null,
   ): Promise<void> {
+    const negotiatedApi = await this.apiVersion();
+    const includeMac =
+      compareDockerApiVersions(negotiatedApi, API_VERSION_ENDPOINT_MAC) >= 0;
+    const includeGwPriority =
+      compareDockerApiVersions(negotiatedApi, API_VERSION_GW_PRIORITY) >= 0;
     const actual = await this.inspect(container.Id);
     const actualNetworks = actual.NetworkSettings?.Networks ?? {};
     const desiredNetworks =
@@ -765,7 +786,10 @@ export class DockerEngine {
         `/networks/${encodeURIComponent(network)}/connect`,
         {
           Container: container.Id,
-          EndpointConfig: networkEndpoint(container, endpoint),
+          EndpointConfig: networkEndpoint(container, endpoint, {
+            includeMac,
+            includeGwPriority,
+          }),
         },
       );
     }
