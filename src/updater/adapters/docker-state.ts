@@ -21,6 +21,7 @@ import { STABLE_VERSION } from '../manifest';
 import { UUID } from '../store';
 import {
   DockerContainer,
+  type DockerEndpoint,
   DockerEngine,
   DockerMount,
   type OfficialImageSource,
@@ -45,6 +46,8 @@ export interface CreateIntentEntry {
   prevName: string;
   originalId: string;
   expectedImageId: string;
+  originalRestartPolicy?: { Name: string; MaximumRetryCount?: number };
+  originalNetworks?: Record<string, DockerEndpoint>;
 }
 
 const DEFAULT_BACKUP_RETENTION = 3;

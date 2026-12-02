@@ -250,6 +250,29 @@ export function resolveDataDirInControl(
   return null;
 }
 
+function findNestedDataMounts(
+  container: DockerContainer,
+  dataDir: string,
+): string[] {
+  const normData = normalizePosixPath(dataDir);
+  if (normData === '/') return [];
+  const excludedPrefixes = [`${normData}/server`, `${normData}/server-relay`];
+  const nested: string[] = [];
+  for (const mount of container.Mounts ?? []) {
+    const dest = normalizePosixPath(mount.Destination);
+    if (dest === normData || !dest.startsWith(`${normData}/`)) continue;
+    if (
+      excludedPrefixes.some(
+        (prefix) => dest === prefix || dest.startsWith(`${prefix}/`),
+      )
+    ) {
+      continue;
+    }
+    nested.push(dest);
+  }
+  return nested;
+}
+
 function pushUniqueBlocker(blockers: Blocker[], blocker: Blocker): void {
   if (!blockers.some((existing) => existing.code === blocker.code)) {
     blockers.push(blocker);
@@ -377,6 +400,24 @@ export function validateBusinessStorageAndFences(params: {
 
   if (backend) {
     const backendEnv = parseEnvList(backend.Config.Env);
+    const backendDataDir = backendEnv.DATA_DIR || '/data';
+    const nestedBackendDataMounts = findNestedDataMounts(
+      backend,
+      backendDataDir,
+    );
+    const nestedControlDataMounts = findNestedDataMounts(
+      control,
+      paths.dataDir,
+    );
+    const allNested = Array.from(
+      new Set([...nestedBackendDataMounts, ...nestedControlDataMounts]),
+    );
+    if (allNested.length > 0) {
+      pushUniqueBlocker(discoveryBlockers, {
+        code: 'DEPLOYMENT_NESTED_DATA_MOUNT_UNSUPPORTED',
+        message: `Additional nested mounts inside DATA_DIR (${allNested.join(', ')}) are not supported for automatic backup and rollback. Consolidate business data under a single shared DATA_DIR mount or update manually.`,
+      });
+    }
     const backendMaintFile = backendEnv.SYSTEM_UPDATE_MAINTENANCE_FILE?.trim();
     const backendMaint = backendMaintFile
       ? resolveContainerPathStorage(backend, backendMaintFile)

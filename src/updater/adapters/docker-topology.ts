@@ -335,7 +335,7 @@ async function findSharedLatestConflict(params: {
   managedIds: ReadonlySet<string>;
   ownProject: string | undefined;
   trackedRepos: readonly { component: Component; repository: string }[];
-}): Promise<string | null> {
+}): Promise<{ repository: string; containerName: string } | null> {
   const { engine, managedIds, ownProject, trackedRepos } = params;
   if (trackedRepos.length === 0) return null;
   const matchesTrackedLatest = (
@@ -362,9 +362,13 @@ async function findSharedLatestConflict(params: {
     const isOtherProject = Boolean(otherProject && otherProject !== ownProject);
     if (!isRunning && !isOtherProject) continue;
 
+    const itemName =
+      stripLeadingSlash(item.Names?.[0] ?? '') || item.Id.slice(0, 12);
     const imageRef = item.Image ?? '';
     const directMatch = matchesTrackedLatest(imageRef, item.Labels);
-    if (directMatch) return directMatch;
+    if (directMatch) {
+      return { repository: directMatch, containerName: itemName };
+    }
 
     const svc = item.Labels?.['com.docker.compose.service'];
     const looksRelated =
@@ -380,10 +384,26 @@ async function findSharedLatestConflict(params: {
         inspected.Config.Image ?? '',
         inspected.Config.Labels,
       );
-      if (inspectedMatch) return inspectedMatch;
+      if (inspectedMatch) {
+        return {
+          repository: inspectedMatch,
+          containerName: stripLeadingSlash(inspected.Name) || itemName,
+        };
+      }
     }
   }
   return null;
+}
+
+function hasComposeOverrideConfigFile(container: DockerContainer): boolean {
+  const raw =
+    container.Config.Labels?.['com.docker.compose.project.config_files'] ?? '';
+  return raw
+    .split(',')
+    .map((entry) => entry.trim())
+    .some((entry) =>
+      /(?:^|[/\\])(?:docker-)?compose\.override\.ya?ml$/i.test(entry),
+    );
 }
 
 export async function validateDeploymentDefinitionSync(params: {
@@ -434,9 +454,12 @@ export async function validateDeploymentDefinitionSync(params: {
     const source = parseOfficialImage(image, component);
     if (!source) continue;
     if (!usesLatest) {
+      const staleOverrideHint = hasComposeOverrideConfigFile(container)
+        ? ' A Compose override file is loaded; if you migrated from a legacy 1.12.x layout, remove the stale docker-compose.override.yml file and recreate with --pull never.'
+        : '';
       discoveryBlockers.push({
         code: 'DEPLOYMENT_IMAGE_PINNED',
-        message: `The ${role} container uses a pinned image (${image}) without a managed Compose override file. Switch it to :latest for automatic updates, or update pinned versions manually in your Compose/orchestrator definition.`,
+        message: `The ${role} container uses a pinned image (${image}) without a managed Compose override file. Switch it to :latest for automatic updates, or update pinned versions manually in your Compose/orchestrator definition.${staleOverrideHint}`,
       });
       continue;
     }
@@ -456,16 +479,16 @@ export async function validateDeploymentDefinitionSync(params: {
     backend?.Config.Labels?.['com.docker.compose.project'] ??
     control.Config.Labels?.['com.docker.compose.project'];
   try {
-    const conflictRepo = await findSharedLatestConflict({
+    const conflict = await findSharedLatestConflict({
       engine,
       managedIds,
       ownProject,
       trackedRepos,
     });
-    if (conflictRepo) {
+    if (conflict) {
       discoveryBlockers.push({
         code: 'DEPLOYMENT_SHARED_LATEST_CONFLICT',
-        message: `Another rustdesk-console deployment on this Docker host uses ${conflictRepo}. Automatic :latest tag updates are disabled when multiple stacks share a host without per-project Compose override files.`,
+        message: `Another rustdesk-console container (${conflict.containerName}) on this Docker host uses ${conflict.repository}. Automatic :latest tag updates are disabled when multiple stacks share a host without per-project Compose override files.`,
       });
     }
   } catch (error) {
