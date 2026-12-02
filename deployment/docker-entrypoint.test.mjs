@@ -56,6 +56,10 @@ test(
     await fs.writeFile(join(data, 'server-relay', 'blacklist.txt'), 'none', {
       mode: 0o600,
     });
+    await fs.mkdir(join(data, 'management'), { mode: 0o700 });
+    await fs.writeFile(join(data, 'management', 'hbbs-bans.json'), '{}', {
+      mode: 0o644,
+    });
 
     const socket = join(root, 'docker.sock');
     const server = createServer();
@@ -101,6 +105,11 @@ test(
     const hbbrFile = await fs.stat(join(data, 'server-relay', 'blacklist.txt'));
     assert.equal(hbbrFile.uid, 0);
     assert.equal(hbbrFile.gid, 0);
+    const hbbsMgmtFile = await fs.stat(
+      join(data, 'management', 'hbbs-bans.json'),
+    );
+    assert.equal(hbbsMgmtFile.uid, 0);
+    assert.equal(hbbsMgmtFile.gid, 0);
     assert.equal((await fs.stat(state)).uid, 0);
   },
 );

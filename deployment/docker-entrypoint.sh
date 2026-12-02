@@ -37,7 +37,7 @@ if [ "$(id -u)" = 0 ]; then
     mkdir -p "$data_dir"
     chown -h 1000:1000 "$data_dir"
     find "$data_dir" -xdev \
-      \( -path "$data_dir/server" -o -path "$data_dir/server-relay" -o -path "$data_dir/.system-update" \) -prune -o \
+      \( -path "$data_dir/server" -o -path "$data_dir/server-relay" -o -path "$data_dir/management" -o -path "$data_dir/.system-update" \) -prune -o \
       \( \! -user 1000 -o \! -group 1000 \) -exec chown -h 1000:1000 {} +
   fi
   # Always drop API privileges to 1000:1000 with supplementary groups cleared.

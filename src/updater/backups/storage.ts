@@ -114,6 +114,7 @@ export function contextExcluded(
   // Never touch co-deployed live RustDesk server (`hbbs` / `hbbr`) mounts or legacy updater dot-directories.
   result.add(join(dataRoot, 'server'));
   result.add(join(dataRoot, 'server-relay'));
+  result.add(join(dataRoot, 'management'));
   result.add(join(dataRoot, '.system-update'));
   return result;
 }
