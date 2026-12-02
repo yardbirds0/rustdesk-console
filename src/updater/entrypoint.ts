@@ -12,6 +12,7 @@ import { Planner } from './planner';
 import { OfficialCatalog } from './catalog';
 import {
   cleanupFinishedDockerWorkers,
+  disarmDockerWorkerRestart,
   discoverDockerInstallation,
   DockerDeployment,
 } from './adapters/docker';
@@ -370,6 +371,18 @@ export async function updaterMain(mode: string): Promise<void> {
         const engine = new DockerEngine(
           process.env.DOCKER_SOCKET ?? installation.docker.socketPath,
         );
+        const finalRecord = await store.job(jobId!).catch(() => null);
+        if (
+          finalRecord &&
+          (terminal(finalRecord) ||
+            finalRecord.view.status === 'recovery_required')
+        ) {
+          await disarmDockerWorkerRestart(
+            engine,
+            installation.installationId,
+            jobId!,
+          ).catch(() => undefined);
+        }
         await cleanupFinishedDockerWorkers(
           engine,
           store,

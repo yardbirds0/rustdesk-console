@@ -245,9 +245,10 @@ function validateControlMounts(params: {
     });
   }
   const stateWritableMount = Boolean(
-    findCoveringMount(mounts, paths.stateDir)?.RW &&
-    findCoveringMount(mounts, paths.maintenanceFile)?.RW &&
-    findCoveringMount(mounts, paths.ipcDir)?.RW,
+    findCoveringMount(mounts, paths.stateDir, control.HostConfig?.Tmpfs)?.RW &&
+    findCoveringMount(mounts, paths.maintenanceFile, control.HostConfig?.Tmpfs)
+      ?.RW &&
+    findCoveringMount(mounts, paths.ipcDir, control.HostConfig?.Tmpfs)?.RW,
   );
   if (!stateWritableMount) {
     discoveryBlockers.push({

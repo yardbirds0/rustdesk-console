@@ -24,6 +24,7 @@ import {
 import { Health } from './common';
 import {
   cleanupFinishedDockerWorkers,
+  disarmDockerWorkerRestart,
   discoverDockerInstallation,
   DockerDeployment,
   findDockerSocketMount,
@@ -1215,8 +1216,7 @@ describe('DockerDeployment end-to-end discovery, ACR update, and rollback', () =
     expect(workerContainer.HostConfig.DnsSearch).toEqual(['corp.internal']);
     expect(workerContainer.HostConfig.DnsOptions).toEqual(['ndots:2']);
     expect(workerContainer.HostConfig.RestartPolicy).toEqual({
-      Name: 'on-failure',
-      MaximumRetryCount: 10,
+      Name: 'unless-stopped',
     });
   });
 
@@ -2857,5 +2857,116 @@ describe('DockerDeployment end-to-end discovery, ACR update, and rollback', () =
         `synology-rustdesk-console-1-previous-${plan2.planId.slice(0, 12)}`,
       )?.HostConfig.RestartPolicy?.Name,
     ).toBe('no');
+  });
+
+  test('blocks tmpfs shadowing persistent DATA_DIR/maintenance, preserves endpoint-only MAC on updater replacement, and arms/disarms worker unless-stopped policy', async () => {
+    const backend = findByRef('synology-rustdesk-console-1')!;
+    const updater = findByRef('synology-updater-1')!;
+    const origBackendEnv = [...(backend.Config.Env ?? [])];
+    const origBackendMounts = structuredClone(backend.Mounts);
+    const origBackendTmpfs = structuredClone(backend.HostConfig.Tmpfs);
+
+    // 1a. tmpfs in Mounts shadowing DATA_DIR=/data/live over persistent /data must block as DATA_DIR_EPHEMERAL.
+    backend.Config.Env = [
+      ...origBackendEnv.filter((e) => !e.startsWith('DATA_DIR=')),
+      `DATA_DIR=${join(dataDir, 'live')}`,
+    ];
+    backend.Mounts.push({
+      Type: 'tmpfs',
+      Source: '',
+      Destination: join(dataDir, 'live'),
+      RW: true,
+    });
+    const tmpfsDataDisc = await discoverDockerInstallation();
+    expect(tmpfsDataDisc.discoveryBlockers.map((b) => b.code)).toContain(
+      'DATA_DIR_EPHEMERAL',
+    );
+    backend.Mounts = structuredClone(origBackendMounts);
+
+    // 1b. HostConfig.Tmpfs shadowing DATA_DIR=/data/live must also block as DATA_DIR_EPHEMERAL.
+    backend.HostConfig.Tmpfs = { [join(dataDir, 'live')]: '' };
+    const hostTmpfsDataDisc = await discoverDockerInstallation();
+    expect(hostTmpfsDataDisc.discoveryBlockers.map((b) => b.code)).toContain(
+      'DATA_DIR_EPHEMERAL',
+    );
+    backend.Config.Env = [...origBackendEnv];
+    backend.HostConfig.Tmpfs = origBackendTmpfs;
+
+    // 1c. HostConfig.Tmpfs shadowing maintenance directory on backend must block as DEPLOYMENT_MAINTENANCE_FENCE_UNSHARED.
+    backend.HostConfig.Tmpfs = { [maintDir]: '' };
+    const tmpfsMaintDisc = await discoverDockerInstallation();
+    expect(tmpfsMaintDisc.discoveryBlockers.map((b) => b.code)).toContain(
+      'DEPLOYMENT_MAINTENANCE_FENCE_UNSHARED',
+    );
+    backend.HostConfig.Tmpfs = origBackendTmpfs;
+
+    // 2. Endpoint-only static MAC on updater (Config.MacAddress unset) must survive stop + re-inspect + replacementConfig,
+    // and worker must carry `unless-stopped` through the updater replacement window before disarming to `no`.
+    const staticUpdaterMac = '02:42:ac:11:00:99';
+    updater.Config.MacAddress = undefined;
+    updater.NetworkSettings.Networks.synology_default.MacAddress =
+      staticUpdaterMac;
+
+    const disc = await discoverDockerInstallation();
+    expect(disc.discoveryBlockers).toEqual([]);
+    const store = new UpdateStore(disc.installation.stateDir);
+    await store.initialize();
+    const dep = new DockerDeployment(
+      disc.installation,
+      disc.discoveryBlockers,
+      undefined,
+      async (url) => {
+        const res = await fetch(url);
+        if (!res.ok) throw new Error('500 broken');
+        return (await res.json()) as Health;
+      },
+      (component) =>
+        Promise.resolve(
+          component === 'backend' ? acrPlatformShaBackend : acrPlatformShaWeb,
+        ),
+      helperVerifierSpy,
+    );
+    const planner = new Planner(
+      disc.installation,
+      dep,
+      createBackupAdapter(disc.installation.database),
+      mockCatalog(),
+      store,
+    );
+    const control = new UpdateControl(planner);
+    const plan = await planner.create();
+    const job = await control.accept(
+      {
+        planId: plan.planId,
+        idempotencyKey: randomUUID(),
+        acknowledgeDowntime: true,
+      },
+      'admin-1',
+    );
+    const worker = findByRef(`rustdesk-console-update-${job.jobId}`)!;
+    expect(worker.HostConfig.RestartPolicy).toEqual({ Name: 'unless-stopped' });
+
+    process.env.DOCKER_CONTAINER_ID = worker.Id;
+    await new UpdateWorker(planner).run(job.jobId);
+    expect((await store.job(job.jobId)).view.status).toBe('succeeded');
+
+    // Recreated updater must retain its endpoint-only static MAC!
+    const newUpdater = findByRef('synology-updater-1')!;
+    expect(newUpdater.Id).not.toBe(updater.Id);
+    expect(
+      newUpdater.NetworkSettings.Networks.synology_default.MacAddress,
+    ).toBe(staticUpdaterMac);
+
+    // Disarming worker sets RestartPolicy to `no`; restarting it for recovery re-arms `unless-stopped`.
+    const engine = new DockerEngine(process.env.DOCKER_SOCKET!);
+    await disarmDockerWorkerRestart(
+      engine,
+      disc.installation.installationId,
+      job.jobId,
+    );
+    expect(worker.HostConfig.RestartPolicy).toEqual({ Name: 'no' });
+    worker.State.Running = false;
+    await dep.startWorker(job.jobId);
+    expect(worker.HostConfig.RestartPolicy).toEqual({ Name: 'unless-stopped' });
   });
 });

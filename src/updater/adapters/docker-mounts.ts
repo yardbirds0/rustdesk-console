@@ -142,7 +142,11 @@ export function resolveContainerPathStorage(
   targetPath: string,
 ): StorageLocation | null {
   if (!isAbsoluteContainerPath(targetPath)) return null;
-  const covering = findCoveringMount(container.Mounts ?? [], targetPath);
+  const covering = findCoveringMount(
+    container.Mounts ?? [],
+    targetPath,
+    container.HostConfig?.Tmpfs,
+  );
   if (!covering) return null;
   const subRel = posix.relative(
     normalizePosixPath(covering.Destination),
@@ -168,8 +172,20 @@ export function resolveDataDirInControl(
   backendDataDir: string,
   composeRoot?: string,
 ): string | null {
-  const backendMount = findCoveringMount(backend.Mounts ?? [], backendDataDir);
+  const backendMount = findCoveringMount(
+    backend.Mounts ?? [],
+    backendDataDir,
+    backend.HostConfig?.Tmpfs,
+  );
   if (!backendMount || !backendMount.RW) return null;
+  const ensureUnshadowedInControl = (candidate: string): string | null => {
+    const effective = findCoveringMount(
+      control.Mounts ?? [],
+      candidate,
+      control.HostConfig?.Tmpfs,
+    );
+    return effective && effective.RW ? candidate : null;
+  };
   const subRel = posix.relative(
     normalizePosixPath(backendMount.Destination),
     normalizePosixPath(backendDataDir),
@@ -213,9 +229,11 @@ export function resolveDataDirInControl(
       normalizeBindSourceForCompare(best.Source),
       hostDataPath,
     );
-    return controlRel
-      ? resolve(best.Destination, ...controlRel.split('/'))
-      : resolve(best.Destination);
+    return ensureUnshadowedInControl(
+      controlRel
+        ? resolve(best.Destination, ...controlRel.split('/'))
+        : resolve(best.Destination),
+    );
   }
   if (backendMount.Type === 'volume' && backendMount.Name) {
     const backendSubpath = resolveVolumeSubpath(
@@ -242,9 +260,12 @@ export function resolveDataDirInControl(
         continue;
       }
       const relFromControl = posix.relative(controlVolRoot, backendVolPath);
-      return relFromControl
-        ? resolve(mount.Destination, ...relFromControl.split('/'))
-        : resolve(mount.Destination);
+      const mapped = ensureUnshadowedInControl(
+        relFromControl
+          ? resolve(mount.Destination, ...relFromControl.split('/'))
+          : resolve(mount.Destination),
+      );
+      if (mapped) return mapped;
     }
   }
   return null;
@@ -262,8 +283,14 @@ function findNestedDataMounts(
     `${normData}/management`,
   ];
   const nested: string[] = [];
-  for (const mount of container.Mounts ?? []) {
-    const dest = normalizePosixPath(mount.Destination);
+  const destinations = [
+    ...(container.Mounts ?? []).map((mount) => mount.Destination),
+    ...Object.keys(container.HostConfig?.Tmpfs ?? {}).filter((dest) =>
+      dest.trim(),
+    ),
+  ];
+  for (const rawDest of destinations) {
+    const dest = normalizePosixPath(rawDest);
     if (dest === normData || !dest.startsWith(`${normData}/`)) continue;
     if (
       excludedPrefixes.some(
@@ -272,7 +299,7 @@ function findNestedDataMounts(
     ) {
       continue;
     }
-    nested.push(dest);
+    if (!nested.includes(dest)) nested.push(dest);
   }
   return nested;
 }

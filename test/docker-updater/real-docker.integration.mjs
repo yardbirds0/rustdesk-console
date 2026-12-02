@@ -611,6 +611,19 @@ test('real Docker Engine: maintenance fence HTTP 503, contract guardrails, upgra
     if (running !== 'true') break;
     await delay(500);
   }
+  const workerPolicyAfterExit = await dockerQuiet(
+    'inspect',
+    '-f',
+    '{{.HostConfig.RestartPolicy.Name}}',
+    `rustdesk-console-update-${crashJobId}`,
+  );
+  if (workerPolicyAfterExit) {
+    assert.equal(
+      workerPolicyAfterExit,
+      'no',
+      'Terminal recovery worker must disarm RestartPolicy to no before exit',
+    );
+  }
   await dockerQuiet('rm', '-f', `rustdesk-console-update-${crashJobId}`);
 
   // Scenario B: Real Docker Engine validation-failure rollback (`1.12.1 -> broken 1.12.3`)!
