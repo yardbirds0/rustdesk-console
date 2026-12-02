@@ -61,8 +61,9 @@ When the `updater` profile is enabled:
    updates.
 4. During switching, the helper stops `web` and `backend`, backs up SQLite (via
    the bundled SQLite online backup API) or MySQL plus business files in
-   `DATA_DIR` (leaving co-deployed `hbbs`/`hbbr` `data/server` and
-   `data/server-relay` untouched), disables automatic restart (`RestartPolicy: no`)
+   `DATA_DIR` (leaving co-deployed `hbbs`/`hbbr` `data/server`,
+   `data/server-relay`, and `data/management` untouched), disables automatic
+   restart (`RestartPolicy: no`)
    on retained `<name>-previous-<planPrefix>` containers so a daemon or host
    reboot cannot revive `restart: always` instances alongside the new release,
    creates replacement containers directly from the verified immutable repo

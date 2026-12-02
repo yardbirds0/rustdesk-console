@@ -256,7 +256,11 @@ function findNestedDataMounts(
 ): string[] {
   const normData = normalizePosixPath(dataDir);
   if (normData === '/') return [];
-  const excludedPrefixes = [`${normData}/server`, `${normData}/server-relay`];
+  const excludedPrefixes = [
+    `${normData}/server`,
+    `${normData}/server-relay`,
+    `${normData}/management`,
+  ];
   const nested: string[] = [];
   for (const mount of container.Mounts ?? []) {
     const dest = normalizePosixPath(mount.Destination);
