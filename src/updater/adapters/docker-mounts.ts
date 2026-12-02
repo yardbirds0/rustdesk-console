@@ -177,14 +177,15 @@ export function resolveDataDirInControl(
     backendDataDir,
     backend.HostConfig?.Tmpfs,
   );
-  if (!backendMount || !backendMount.RW) return null;
+  const backendLoc = resolveContainerPathStorage(backend, backendDataDir);
+  if (!backendMount || !backendMount.RW || !backendLoc) return null;
   const ensureUnshadowedInControl = (candidate: string): string | null => {
-    const effective = findCoveringMount(
-      control.Mounts ?? [],
-      candidate,
-      control.HostConfig?.Tmpfs,
-    );
-    return effective && effective.RW ? candidate : null;
+    const controlLoc = resolveContainerPathStorage(control, candidate);
+    return controlLoc &&
+      !controlLoc.readOnly &&
+      storageLocationEquals(backendLoc, controlLoc)
+      ? candidate
+      : null;
   };
   const subRel = posix.relative(
     normalizePosixPath(backendMount.Destination),
@@ -198,9 +199,11 @@ export function resolveDataDirInControl(
     const normalizedRoot = composeRoot
       ? normalizePosixPath(composeRoot)
       : normalizePosixPath(backendDataDir);
-    let best: DockerContainer['Mounts'][number] | undefined;
-    let bestPreferred = false;
-    let bestLen = 0;
+    const candidates: {
+      mount: DockerContainer['Mounts'][number];
+      preferred: boolean;
+      srcLen: number;
+    }[] = [];
     for (const mount of control.Mounts ?? []) {
       if (mount.Type !== 'bind' || !mount.RW || !mount.Source) continue;
       const src = normalizeBindSourceForCompare(mount.Source);
@@ -214,26 +217,25 @@ export function resolveDataDirInControl(
       const dest = normalizePosixPath(mount.Destination);
       const preferred =
         dest === normalizedRoot || dest.startsWith(`${normalizedRoot}/`);
-      if (
-        !best ||
-        (preferred && !bestPreferred) ||
-        (preferred === bestPreferred && src.length > bestLen)
-      ) {
-        best = mount;
-        bestPreferred = preferred;
-        bestLen = src.length;
-      }
+      candidates.push({ mount, preferred, srcLen: src.length });
     }
-    if (!best) return null;
-    const controlRel = posix.relative(
-      normalizeBindSourceForCompare(best.Source),
-      hostDataPath,
+    candidates.sort(
+      (a, b) =>
+        Number(b.preferred) - Number(a.preferred) || b.srcLen - a.srcLen,
     );
-    return ensureUnshadowedInControl(
-      controlRel
-        ? resolve(best.Destination, ...controlRel.split('/'))
-        : resolve(best.Destination),
-    );
+    for (const { mount } of candidates) {
+      const controlRel = posix.relative(
+        normalizeBindSourceForCompare(mount.Source),
+        hostDataPath,
+      );
+      const mapped = ensureUnshadowedInControl(
+        controlRel
+          ? resolve(mount.Destination, ...controlRel.split('/'))
+          : resolve(mount.Destination),
+      );
+      if (mapped) return mapped;
+    }
+    return null;
   }
   if (backendMount.Type === 'volume' && backendMount.Name) {
     const backendSubpath = resolveVolumeSubpath(

@@ -128,6 +128,7 @@ function dockerSocketRequest(socketPath, method, path) {
       : { socketPath, path, method, timeout: 5_000 };
     const req = httpRequest(options, (res) => {
       const chunks = [];
+      res.on('error', rejectReq);
       res.on('data', (chunk) => chunks.push(chunk));
       res.on('end', () => {
         const text = Buffer.concat(chunks).toString('utf8');
@@ -240,7 +241,15 @@ export async function inspectLegacyJobs(stateDir) {
     }
     const res = await readJsonStrict(join(stateDir, 'jobs', name));
     if (res.status === 'missing') continue;
-    if (res.status === 'error' || !res.value?.view?.jobId || !res.value?.view?.createdAt) {
+    const orig = res.value?.originalInstallation;
+    const hasOwnerShape = Boolean(orig && (orig.compose || orig.docker));
+    if (
+      res.status === 'error' ||
+      !res.value?.view?.jobId ||
+      !res.value?.view?.createdAt ||
+      typeof res.value?.view?.status !== 'string' ||
+      !hasOwnerShape
+    ) {
       unreadableFiles.push(name);
       continue;
     }
@@ -249,9 +258,18 @@ export async function inspectLegacyJobs(stateDir) {
   records.sort((a, b) =>
     String(b.view.createdAt).localeCompare(String(a.view.createdAt)),
   );
-  const active = records.find(
+  const activeRecords = records.filter(
     (record) => !TERMINAL_STATUSES.has(record.view.status),
   );
+  const pendingLegacy = activeRecords.find((record) =>
+    isPendingLegacyComposeJob(record),
+  );
+  const active = pendingLegacy ?? activeRecords[0] ?? null;
+  if (activeRecords.length > 1) {
+    unreadableFiles.push(
+      ...activeRecords.map((record) => `${record.view.jobId}.json`),
+    );
+  }
   if (unreadableFiles.length > 0 && !active) {
     return {
       status: 'unreadable',

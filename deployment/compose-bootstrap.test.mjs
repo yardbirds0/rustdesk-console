@@ -102,6 +102,7 @@ test('legacy compose-bootstrap hands over to docker-daemon once active 1.12.x jo
     resolveChild = resolve;
   });
 
+  const signalSource = new EventEmitter();
   const bootstrapPromise = runComposeBootstrap({
     composeRoot: root,
     installationFile: installFile,
@@ -110,7 +111,7 @@ test('legacy compose-bootstrap hands over to docker-daemon once active 1.12.x jo
     maintenanceFile,
     metadataPath: metaFile,
     pollIntervalMs: 25,
-    signalSource: new EventEmitter(),
+    signalSource,
     log: () => {},
     baseEnv: {
       SYSTEM_UPDATE_ROLE: 'updater',
@@ -128,6 +129,13 @@ test('legacy compose-bootstrap hands over to docker-daemon once active 1.12.x jo
         done: Promise.resolve(0),
       };
     },
+  });
+  t.after(async () => {
+    signalSource.emit('SIGTERM');
+    await Promise.race([
+      bootstrapPromise.catch(() => undefined),
+      new Promise((r) => setTimeout(r, 1_000)),
+    ]);
   });
 
   // Wait for standby server to come up and verify 1.12.x verifyHelper() contract.
@@ -182,7 +190,20 @@ test('legacy compose-bootstrap hands over to docker-daemon once active 1.12.x jo
   record.view.finishedAt = '2026-12-01T00:01:00.000Z';
   await fs.writeFile(jobFile, JSON.stringify(record));
 
-  await childLaunched;
+  let launchTimeout;
+  try {
+    await Promise.race([
+      childLaunched,
+      new Promise((_, reject) => {
+        launchTimeout = setTimeout(
+          () => reject(new Error('Timed out waiting for handover launch')),
+          5_000,
+        );
+      }),
+    ]);
+  } finally {
+    clearTimeout(launchTimeout);
+  }
   const exitCode = await bootstrapPromise;
   assert.equal(exitCode, 0);
   assert.ok(launchedEnv);
@@ -518,19 +539,27 @@ test('compose-bootstrap stays in standby while a job file is unreadable and hand
     resolveLaunch = r;
   });
   const socketPath = testSocketPath(root, 'unreadable');
+  const signalSource = new EventEmitter();
   const bootstrapPromise = runComposeBootstrap({
     composeRoot: root,
     stateDir,
     socketPath,
     maintenanceFile: join(root, 'updater-maintenance', 'maintenance.json'),
     pollIntervalMs: 25,
-    signalSource: new EventEmitter(),
+    signalSource,
     log: () => {},
     launchDaemon: () => {
       launched += 1;
       resolveLaunch();
       return { kill: () => {}, done: Promise.resolve(0) };
     },
+  });
+  t.after(async () => {
+    signalSource.emit('SIGTERM');
+    await Promise.race([
+      bootstrapPromise.catch(() => undefined),
+      new Promise((r) => setTimeout(r, 1_000)),
+    ]);
   });
 
   // Wait for compatibility standby server to become ready, proving bootstrap inspected the corrupt record.
@@ -578,7 +607,20 @@ test('compose-bootstrap stays in standby while a job file is unreadable and hand
       originalInstallation: { compose: { projectName: 'legacy' } },
     }),
   );
-  await launchedPromise;
+  let launchTimeout;
+  try {
+    await Promise.race([
+      launchedPromise,
+      new Promise((_, reject) => {
+        launchTimeout = setTimeout(
+          () => reject(new Error('Timed out waiting for handover launch')),
+          5_000,
+        );
+      }),
+    ]);
+  } finally {
+    clearTimeout(launchTimeout);
+  }
   assert.equal(await bootstrapPromise, 0);
   assert.equal(launched, 1);
 });

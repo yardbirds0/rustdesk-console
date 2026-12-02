@@ -280,8 +280,20 @@ async function probeDiscoveredVersions(params: {
     try {
       backendHealthUrl = `${resolvePeerHttpOrigin(control, backend, 3000)}/api/system-update/health`;
       const backendHealth = await healthReader(backendHealthUrl);
-      backendVersion = backendHealth.version;
-      backendCommit = backendHealth.sourceCommit;
+      if (
+        backendHealth.component !== 'backend' ||
+        backendHealth.maintenanceProtocol !== 1
+      ) {
+        backendHealthFailed = true;
+        discoveryBlockers.push({
+          code: 'HEALTH_VERSION_MISMATCH',
+          message:
+            'The running backend health endpoint did not report a compatible maintenance protocol.',
+        });
+      } else {
+        backendVersion = backendHealth.version;
+        backendCommit = backendHealth.sourceCommit;
+      }
     } catch (error) {
       backendHealthFailed = true;
       discoveryBlockers.push(safeError(error).blocker());
@@ -296,8 +308,20 @@ async function probeDiscoveredVersions(params: {
     try {
       webHealthUrl = `${resolvePeerHttpOrigin(control, web, 80)}/system-update-health.json`;
       const webHealth = await healthReader(webHealthUrl);
-      webVersion = webHealth.version;
-      webCommit = webHealth.sourceCommit;
+      if (
+        webHealth.component !== 'web' ||
+        webHealth.maintenanceProtocol !== 1
+      ) {
+        webHealthFailed = true;
+        discoveryBlockers.push({
+          code: 'HEALTH_VERSION_MISMATCH',
+          message:
+            'The running web health endpoint did not report a compatible maintenance protocol.',
+        });
+      } else {
+        webVersion = webHealth.version;
+        webCommit = webHealth.sourceCommit;
+      }
     } catch (error) {
       webHealthFailed = true;
       discoveryBlockers.push(safeError(error).blocker());
@@ -434,6 +458,7 @@ function buildFallbackContext(
   installationId: string,
   platform: Platform,
   paths: ResolvedDockerPaths,
+  legacyComposeRoot = false,
 ): DiscoveredDockerContext {
   const build = readBuildInfo();
   return {
@@ -473,6 +498,7 @@ function buildFallbackContext(
         updaterId: '',
         updaterName: 'updater',
         updaterImage: '',
+        ...(legacyComposeRoot ? { legacyComposeRoot: true } : {}),
       },
     },
   };
@@ -729,6 +755,7 @@ export async function discoverDockerInstallation(
       await resolveFallbackInstallationId(paths.stateDir, paths.stateIsolated),
       plat,
       paths,
+      Boolean(initialComposeRoot),
     );
 
   let daemonInfo: { OSType: string; Architecture?: string };

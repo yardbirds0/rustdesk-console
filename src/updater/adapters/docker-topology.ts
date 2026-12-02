@@ -393,7 +393,7 @@ async function findSharedLatestConflict(params: {
       svc === 'rustdesk-console-web' ||
       svc === 'updater';
     if (looksRelated) {
-      const inspected = await engine.inspect(item.Id).catch(() => null);
+      const inspected = await engine.find(item.Id);
       if (!inspected) continue;
       const inspectedMatch = matchesTrackedLatest(
         inspected.Config.Image ?? '',

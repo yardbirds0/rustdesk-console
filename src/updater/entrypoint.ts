@@ -97,7 +97,13 @@ async function serveControlLoop(params: {
   afterReconcile?: () => Promise<void>;
 }): Promise<void> {
   const { control, socketPath, releaseLock, afterReconcile } = params;
-  const server = await control.listen(socketPath);
+  let server: Awaited<ReturnType<UpdateControl['listen']>>;
+  try {
+    server = await control.listen(socketPath);
+  } catch (error) {
+    await releaseLock().catch(() => undefined);
+    throw error;
+  }
   let reconciling = false;
   const reconcile = async () => {
     if (reconciling) return;
@@ -208,7 +214,8 @@ async function runDockerDaemon(): Promise<void> {
     process.env.SYSTEM_UPDATE_SOCKET ??
     join(initial.installation.ipcDir, 'control.sock');
   assert(
-    !pathsOverlap(initialStateDir, initial.installation.dataDir),
+    !pathsOverlap(initialStateDir, initial.installation.dataDir) &&
+      !initial.discoveryBlockers.some((b) => b.code === 'STATE_NOT_ISOLATED'),
     'STATE_NOT_ISOLATED',
     'Updater state directory must be outside the business data directory.',
   );
@@ -247,9 +254,11 @@ async function runDockerDaemon(): Promise<void> {
       '/var/run/docker.sock',
   );
   const cleanedDockerJobs = new Set<string>();
-  const defaultRetentionCount = initial.installation.docker?.legacyComposeRoot
-    ? 0
-    : undefined;
+  const defaultRetentionCount =
+    initial.installation.docker?.legacyComposeRoot ||
+    Boolean(process.env.SYSTEM_UPDATE_COMPOSE_ROOT?.trim())
+      ? 0
+      : undefined;
   await serveControlLoop({
     control,
     socketPath,

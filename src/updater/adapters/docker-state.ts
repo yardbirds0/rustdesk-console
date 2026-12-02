@@ -479,16 +479,20 @@ export async function ensureInstallationId(stateDir: string): Promise<string> {
   } catch (error) {
     if (!missing(error)) throw error;
   }
+  let legacyId: string | null = null;
   try {
     const persisted = await readJson<{ installationId: string }>(
       join(stateDir, 'installation.json'),
     );
     if (persisted?.installationId && UUID.test(persisted.installationId)) {
-      await atomicWrite(idFile, { installationId: persisted.installationId });
-      return persisted.installationId;
+      legacyId = persisted.installationId;
     }
   } catch {
     /* Ignore absent or unreadable legacy installation.json and mint a new ID. */
+  }
+  if (legacyId) {
+    await atomicWrite(idFile, { installationId: legacyId });
+    return legacyId;
   }
   const created = randomUUID();
   await atomicWrite(idFile, { installationId: created });

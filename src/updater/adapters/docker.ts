@@ -548,10 +548,18 @@ export class DockerDeployment implements DeploymentAdapter {
     await verifyHealth(liveInstallation, targets, this.health, {
       checkLiveness: async (attempt) => {
         if (attempt < 2) return;
-        const [liveBackend, liveWeb] = await Promise.all([
-          this.engine.inspect(this.settings.backendName),
-          this.engine.inspect(this.settings.webName),
-        ]);
+        let liveBackend: DockerContainer;
+        let liveWeb: DockerContainer;
+        try {
+          [liveBackend, liveWeb] = await Promise.all([
+            this.engine.inspect(this.settings.backendName),
+            this.engine.inspect(this.settings.webName),
+          ]);
+        } catch {
+          // Treat transient Docker inspect timeouts/errors as unknown liveness
+          // so verifyHealth continues retrying instead of aborting prematurely.
+          return;
+        }
         if (isContainerRunning(liveBackend) && isContainerRunning(liveWeb)) {
           consecutiveStopped = 0;
           return;
