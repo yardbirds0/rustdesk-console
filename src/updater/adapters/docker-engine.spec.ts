@@ -805,6 +805,14 @@ describe('DockerEngine API client and container replacement config', () => {
         },
       }),
     ).toBe(true);
+    expect(
+      hasDynamicPublishedPorts({
+        ...stopped,
+        HostConfig: {
+          PortBindings: { '3000/tcp': [] },
+        },
+      }),
+    ).toBe(true);
 
     const next = replacementConfig(
       stopped,

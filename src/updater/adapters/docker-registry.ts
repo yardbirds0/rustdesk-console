@@ -18,12 +18,21 @@ export type PlatformDigestResolver = (
   arch: 'x64' | 'arm64',
 ) => Promise<string>;
 
+async function cancelResponseBody(res: Response): Promise<void> {
+  try {
+    await res.body?.cancel();
+  } catch {
+    /* Best-effort body release; preserve the primary error. */
+  }
+}
+
 async function readBoundedResponse(
   res: Response,
   maxBytes = MAX_REGISTRY_RESPONSE_BYTES,
 ): Promise<Buffer> {
   const length = Number(res.headers.get('content-length'));
   if (Number.isFinite(length) && length > maxBytes) {
+    await cancelResponseBody(res);
     throw new UpdateError(
       'RELEASE_CATALOG_UNAVAILABLE',
       'Registry verification response exceeded size limit.',
@@ -153,6 +162,7 @@ export const resolvePlatformDigestFromGhcrIndex: PlatformDigestResolver =
         );
         if (!tokenRes.ok) {
           retryable = !isNonRetryableStatus(tokenRes.status);
+          await cancelResponseBody(tokenRes);
           throw new UpdateError(
             'RELEASE_CATALOG_UNAVAILABLE',
             'Could not obtain GHCR manifest verification token.',
@@ -182,6 +192,7 @@ export const resolvePlatformDigestFromGhcrIndex: PlatformDigestResolver =
         );
         if (!indexRes.ok) {
           retryable = !isNonRetryableStatus(indexRes.status);
+          await cancelResponseBody(indexRes);
           throw new UpdateError(
             'RELEASE_CATALOG_UNAVAILABLE',
             'Could not fetch the official OCI index descriptor for digest verification.',

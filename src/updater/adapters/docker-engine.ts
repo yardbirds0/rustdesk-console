@@ -614,12 +614,12 @@ export class DockerEngine {
     if (current.State.Running || current.State.Status === 'restarting') {
       await this.call(
         'POST',
-        `/containers/${encodeURIComponent(name)}/stop?t=${timeoutSeconds}`,
+        `/containers/${encodeURIComponent(current.Id)}/stop?t=${timeoutSeconds}`,
         undefined,
         Math.max(120_000, (timeoutSeconds + 30) * 1000),
       );
     }
-    const after = await this.inspect(name);
+    const after = await this.inspect(current.Id);
     assert(
       !after.State.Running && after.State.Status !== 'restarting',
       'SERVICES_STILL_WRITING',

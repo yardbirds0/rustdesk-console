@@ -143,7 +143,10 @@ export function hasDynamicPublishedPorts(container: DockerContainer): boolean {
   )) {
     if (
       Array.isArray(bindings) &&
-      bindings.some((binding) => !binding.HostPort || binding.HostPort === '0')
+      (bindings.length === 0 ||
+        bindings.some(
+          (binding) => !binding.HostPort || binding.HostPort === '0',
+        ))
     ) {
       return true;
     }
