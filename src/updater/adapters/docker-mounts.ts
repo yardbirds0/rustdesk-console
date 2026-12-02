@@ -25,7 +25,7 @@ export type StorageLocation =
       mountDest: string;
     };
 
-export function resolveVolumeSubpath(
+function resolveVolumeSubpath(
   container: DockerContainer,
   destination: string,
 ): string {
@@ -38,7 +38,7 @@ export function resolveVolumeSubpath(
   return posix.normalize(raw).replace(/^\/+/, '');
 }
 
-export function normalizeBindSourceForCompare(value: string): string {
+function normalizeBindSourceForCompare(value: string): string {
   const forward = value.replace(/\\/g, '/');
   const winDrive = /^([A-Za-z]):\/(.*)$/.exec(forward);
   if (winDrive) {
@@ -68,14 +68,14 @@ function isAbsoluteContainerPath(value: string | undefined): value is string {
   return trimmed.startsWith('/') || /^[A-Za-z]:[\\/]/.test(trimmed);
 }
 
-export function posixPathsOverlap(left: string, right: string): boolean {
+function posixPathsOverlap(left: string, right: string): boolean {
   const a = posix.resolve('/', left);
   const b = posix.resolve('/', right);
   if (a === '/' || b === '/') return true;
   return a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`);
 }
 
-export function storageLocationEquals(
+function storageLocationEquals(
   left: StorageLocation,
   right: StorageLocation,
 ): boolean {
@@ -155,7 +155,7 @@ export function resolveContainerPathStorage(
   return mountToStorageLocation(container, covering, subRel);
 }
 
-export function listContainerStorageMounts(
+function listContainerStorageMounts(
   container: DockerContainer,
 ): StorageLocation[] {
   const locations: StorageLocation[] = [];
@@ -310,6 +310,154 @@ function pushUniqueBlocker(blockers: Blocker[], blocker: Blocker): void {
   }
 }
 
+function validateBusinessMountIsolation(params: {
+  container: DockerContainer;
+  label: 'backend' | 'web';
+  socketPath: string;
+  updaterDockerSocketLoc: StorageLocation | null;
+  updaterState: StorageLocation | null;
+  updaterMaint: StorageLocation | null;
+  updaterIpcDir: StorageLocation | null;
+  discoveryBlockers: Blocker[];
+}): void {
+  const {
+    container,
+    label,
+    socketPath,
+    updaterDockerSocketLoc,
+    updaterState,
+    updaterMaint,
+    updaterIpcDir,
+    discoveryBlockers,
+  } = params;
+  const containerMounts = listContainerStorageMounts(container);
+  const hasDockerSock =
+    Boolean(findDockerSocketMount(container.Mounts ?? [], socketPath)) ||
+    Boolean(
+      updaterDockerSocketLoc &&
+      containerMounts.some((mount) =>
+        storageLocationsOverlap(mount, updaterDockerSocketLoc),
+      ),
+    );
+  if (hasDockerSock) {
+    pushUniqueBlocker(discoveryBlockers, {
+      code: 'BUSINESS_DOCKER_SOCKET_MOUNTED',
+      message: `The ${label} container must not mount the Docker socket.`,
+    });
+  }
+  if (
+    updaterState &&
+    containerMounts.some((mount) =>
+      storageLocationsOverlap(mount, updaterState),
+    )
+  ) {
+    pushUniqueBlocker(discoveryBlockers, {
+      code: 'STATE_NOT_ISOLATED',
+      message: `The ${label} container must not mount updater private state storage.`,
+    });
+  }
+  if (
+    updaterMaint &&
+    containerMounts.some(
+      (mount) =>
+        !mount.readOnly && storageLocationsOverlap(mount, updaterMaint),
+    )
+  ) {
+    pushUniqueBlocker(discoveryBlockers, {
+      code: 'DEPLOYMENT_MAINTENANCE_MOUNT_UNSAFE',
+      message: `The ${label} container must mount updater maintenance storage read-only.`,
+    });
+  }
+  if (
+    updaterIpcDir &&
+    containerMounts.some(
+      (mount) =>
+        !mount.readOnly && storageLocationsOverlap(mount, updaterIpcDir),
+    )
+  ) {
+    pushUniqueBlocker(discoveryBlockers, {
+      code: 'DEPLOYMENT_IPC_MOUNT_UNSAFE',
+      message: `The ${label} container must mount updater IPC storage read-only.`,
+    });
+  }
+}
+
+function validateBackendSharedFences(params: {
+  control: DockerContainer;
+  backend: DockerContainer;
+  controlDataDir: string;
+  updaterMaint: StorageLocation | null;
+  updaterIpcSocket: StorageLocation | null;
+  discoveryBlockers: Blocker[];
+}): void {
+  const {
+    control,
+    backend,
+    controlDataDir,
+    updaterMaint,
+    updaterIpcSocket,
+    discoveryBlockers,
+  } = params;
+  const backendEnv = parseEnvList(backend.Config.Env);
+  const backendDataDir = backendEnv.DATA_DIR || '/data';
+  const allNested = Array.from(
+    new Set([
+      ...findNestedDataMounts(backend, backendDataDir),
+      ...findNestedDataMounts(control, controlDataDir),
+    ]),
+  );
+  if (allNested.length > 0) {
+    pushUniqueBlocker(discoveryBlockers, {
+      code: 'DEPLOYMENT_NESTED_DATA_MOUNT_UNSUPPORTED',
+      message: `Additional nested mounts inside DATA_DIR (${allNested.join(', ')}) are not supported for automatic backup and rollback. Consolidate business data under a single shared DATA_DIR mount or update manually.`,
+    });
+  }
+  const backendMaintFile = backendEnv.SYSTEM_UPDATE_MAINTENANCE_FILE?.trim();
+  const backendMaint = backendMaintFile
+    ? resolveContainerPathStorage(backend, backendMaintFile)
+    : null;
+  if (
+    !backendMaintFile ||
+    !backendMaint ||
+    !updaterMaint ||
+    !storageLocationEquals(updaterMaint, backendMaint)
+  ) {
+    pushUniqueBlocker(discoveryBlockers, {
+      code: 'DEPLOYMENT_MAINTENANCE_FENCE_UNSHARED',
+      message:
+        'Configure SYSTEM_UPDATE_MAINTENANCE_FILE on rustdesk-console and mount the same updater maintenance storage read-only as updater before updating.',
+    });
+  } else if (!backendMaint.readOnly) {
+    pushUniqueBlocker(discoveryBlockers, {
+      code: 'DEPLOYMENT_MAINTENANCE_MOUNT_UNSAFE',
+      message:
+        'The backend container must mount updater maintenance storage read-only.',
+    });
+  }
+
+  const backendSocketFile =
+    backendEnv.SYSTEM_UPDATE_SOCKET?.trim() ||
+    '/run/rustdesk-console-updater/control.sock';
+  const backendIpc = resolveContainerPathStorage(backend, backendSocketFile);
+  if (
+    !backendIpc ||
+    !updaterIpcSocket ||
+    !storageLocationEquals(updaterIpcSocket, backendIpc)
+  ) {
+    pushUniqueBlocker(discoveryBlockers, {
+      code: 'DEPLOYMENT_IPC_UNSHARED',
+      message:
+        'Mount the same updater IPC storage read-only on rustdesk-console (matching SYSTEM_UPDATE_SOCKET) as updater before updating.',
+    });
+  } else if (!backendIpc.readOnly) {
+    pushUniqueBlocker(discoveryBlockers, {
+      code: 'DEPLOYMENT_IPC_MOUNT_UNSAFE',
+      message:
+        'The backend container must mount updater IPC storage read-only.',
+    });
+  }
+}
+
 export function validateBusinessStorageAndFences(params: {
   control: DockerContainer;
   backend: DockerContainer | null;
@@ -375,124 +523,27 @@ export function validateBusinessStorageAndFences(params: {
     [web, 'web'],
   ] as const) {
     if (!container) continue;
-    const containerMounts = listContainerStorageMounts(container);
-    const hasDockerSock =
-      Boolean(
-        findDockerSocketMount(container.Mounts ?? [], paths.socketPath),
-      ) ||
-      Boolean(
-        updaterDockerSocketLoc &&
-        containerMounts.some((mount) =>
-          storageLocationsOverlap(mount, updaterDockerSocketLoc),
-        ),
-      );
-    if (hasDockerSock) {
-      pushUniqueBlocker(discoveryBlockers, {
-        code: 'BUSINESS_DOCKER_SOCKET_MOUNTED',
-        message: `The ${label} container must not mount the Docker socket.`,
-      });
-    }
-    if (
-      updaterState &&
-      containerMounts.some((mount) =>
-        storageLocationsOverlap(mount, updaterState),
-      )
-    ) {
-      pushUniqueBlocker(discoveryBlockers, {
-        code: 'STATE_NOT_ISOLATED',
-        message: `The ${label} container must not mount updater private state storage.`,
-      });
-    }
-    if (
-      updaterMaint &&
-      containerMounts.some(
-        (mount) =>
-          !mount.readOnly && storageLocationsOverlap(mount, updaterMaint),
-      )
-    ) {
-      pushUniqueBlocker(discoveryBlockers, {
-        code: 'DEPLOYMENT_MAINTENANCE_MOUNT_UNSAFE',
-        message: `The ${label} container must mount updater maintenance storage read-only.`,
-      });
-    }
-    if (
-      updaterIpcDir &&
-      containerMounts.some(
-        (mount) =>
-          !mount.readOnly && storageLocationsOverlap(mount, updaterIpcDir),
-      )
-    ) {
-      pushUniqueBlocker(discoveryBlockers, {
-        code: 'DEPLOYMENT_IPC_MOUNT_UNSAFE',
-        message: `The ${label} container must mount updater IPC storage read-only.`,
-      });
-    }
+    validateBusinessMountIsolation({
+      container,
+      label,
+      socketPath: paths.socketPath,
+      updaterDockerSocketLoc,
+      updaterState,
+      updaterMaint,
+      updaterIpcDir,
+      discoveryBlockers,
+    });
   }
 
   if (backend) {
-    const backendEnv = parseEnvList(backend.Config.Env);
-    const backendDataDir = backendEnv.DATA_DIR || '/data';
-    const nestedBackendDataMounts = findNestedDataMounts(
-      backend,
-      backendDataDir,
-    );
-    const nestedControlDataMounts = findNestedDataMounts(
+    validateBackendSharedFences({
       control,
-      paths.dataDir,
-    );
-    const allNested = Array.from(
-      new Set([...nestedBackendDataMounts, ...nestedControlDataMounts]),
-    );
-    if (allNested.length > 0) {
-      pushUniqueBlocker(discoveryBlockers, {
-        code: 'DEPLOYMENT_NESTED_DATA_MOUNT_UNSUPPORTED',
-        message: `Additional nested mounts inside DATA_DIR (${allNested.join(', ')}) are not supported for automatic backup and rollback. Consolidate business data under a single shared DATA_DIR mount or update manually.`,
-      });
-    }
-    const backendMaintFile = backendEnv.SYSTEM_UPDATE_MAINTENANCE_FILE?.trim();
-    const backendMaint = backendMaintFile
-      ? resolveContainerPathStorage(backend, backendMaintFile)
-      : null;
-    if (
-      !backendMaintFile ||
-      !backendMaint ||
-      !updaterMaint ||
-      !storageLocationEquals(updaterMaint, backendMaint)
-    ) {
-      pushUniqueBlocker(discoveryBlockers, {
-        code: 'DEPLOYMENT_MAINTENANCE_FENCE_UNSHARED',
-        message:
-          'Configure SYSTEM_UPDATE_MAINTENANCE_FILE on rustdesk-console and mount the same updater maintenance storage read-only as updater before updating.',
-      });
-    } else if (!backendMaint.readOnly) {
-      pushUniqueBlocker(discoveryBlockers, {
-        code: 'DEPLOYMENT_MAINTENANCE_MOUNT_UNSAFE',
-        message:
-          'The backend container must mount updater maintenance storage read-only.',
-      });
-    }
-
-    const backendSocketFile =
-      backendEnv.SYSTEM_UPDATE_SOCKET?.trim() ||
-      '/run/rustdesk-console-updater/control.sock';
-    const backendIpc = resolveContainerPathStorage(backend, backendSocketFile);
-    if (
-      !backendIpc ||
-      !updaterIpcSocket ||
-      !storageLocationEquals(updaterIpcSocket, backendIpc)
-    ) {
-      pushUniqueBlocker(discoveryBlockers, {
-        code: 'DEPLOYMENT_IPC_UNSHARED',
-        message:
-          'Mount the same updater IPC storage read-only on rustdesk-console (matching SYSTEM_UPDATE_SOCKET) as updater before updating.',
-      });
-    } else if (!backendIpc.readOnly) {
-      pushUniqueBlocker(discoveryBlockers, {
-        code: 'DEPLOYMENT_IPC_MOUNT_UNSAFE',
-        message:
-          'The backend container must mount updater IPC storage read-only.',
-      });
-    }
+      backend,
+      controlDataDir: paths.dataDir,
+      updaterMaint,
+      updaterIpcSocket,
+      discoveryBlockers,
+    });
   }
 }
 
