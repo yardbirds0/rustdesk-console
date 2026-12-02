@@ -20,9 +20,8 @@ GitOps workflow).
 
 ### Enabling WebUI one-click updates (`updater` profile)
 
-To enable coordinated WebUI one-click updates without configuring
-`CONSOLE_INSTALL_DIR` or `docker-compose.override.yml`, enable the optional
-dedicated `updater` service in `.env`:
+To enable coordinated WebUI one-click updates, enable the optional dedicated
+`updater` service in `.env`:
 
 ```dotenv
 COMPOSE_PROFILES=updater
@@ -113,9 +112,14 @@ managed updates enforce the following preflight requirements:
   is required. Docker Swarm, Kubernetes, Nomad, and cross-container references
   (`network_mode`, `ipc`, `pid` set to `container:...`, or `volumes_from`)
   targeting replaced managed containers are blocked in preflight.
-- Outbound proxy users must configure `HTTPS_PROXY` (or `https_proxy`);
-  `HTTP_PROXY` and `ALL_PROXY` are stripped by the updater bootstrap so release
-  requests only use HTTPS proxies.
+- Outbound proxy users can configure `HTTPS_PROXY` (and optionally `NO_PROXY`)
+  directly in `.env`; `docker-compose.yml` forwards them to `updater` (and its
+  temporary helper worker), while `HTTP_PROXY` and `ALL_PROXY` are stripped by
+  the updater bootstrap so release manifest requests only use HTTPS proxies and
+  internal HTTP health checks stay direct. To switch all three Console images
+  (`rustdesk-console`, `rustdesk-console-web`, `updater`) together between
+  Docker Hub, GHCR, and Alibaba Cloud ACR, set `CONSOLE_IMAGE_REGISTRY` in
+  `.env` (default `docker.io`, no trailing slash).
 
 Using Docker named volumes (`updater-state`, `updater-ipc`,
 `updater-maintenance`) avoids host long-path issues for the Unix control socket
