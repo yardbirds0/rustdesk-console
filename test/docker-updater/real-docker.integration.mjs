@@ -93,19 +93,33 @@ test('real Docker Engine: maintenance fence HTTP 503, contract guardrails, upgra
   // Snapshot any pre-existing :latest image IDs so cleanup leaves host tidy.
   const prevBackendLatest = await dockerQuiet('image', 'inspect', '-f', '{{.Id}}', `${backendRepo}:latest`);
   const prevWebLatest = await dockerQuiet('image', 'inspect', '-f', '{{.Id}}', `${webRepo}:latest`);
+  let testInstallationId = null;
 
   t.after(async () => {
     const related = (
       await dockerQuiet('ps', '-a', '--format', '{{.Names}}')
     )
       .split(/\r?\n/)
-      .filter(
-        (n) =>
-          n.startsWith(`${project}-`) ||
-          n.startsWith('rustdesk-console-update-'),
-      );
+      .filter((n) => n.startsWith(`${project}-`));
     for (const name of related) {
       await dockerQuiet('rm', '-f', name);
+    }
+    if (testInstallationId) {
+      const ownedWorkers = (
+        await dockerQuiet(
+          'ps',
+          '-a',
+          '--filter',
+          `label=io.rustdesk-console.installation=${testInstallationId}`,
+          '--format',
+          '{{.Names}}',
+        )
+      )
+        .split(/\r?\n/)
+        .filter((n) => n.startsWith('rustdesk-console-update-'));
+      for (const name of ownedWorkers) {
+        await dockerQuiet('rm', '-f', name);
+      }
     }
     for (const vol of [stateVol, ipcVol, maintVol]) {
       await dockerQuiet('volume', 'rm', '-f', vol);
@@ -204,9 +218,11 @@ test('real Docker Engine: maintenance fence HTTP 503, contract guardrails, upgra
   await docker('volume', 'create', ipcVol);
   await docker('volume', 'create', maintVol);
 
-  // 2. Start real backend, web, and dedicated updater containers using Compose labels & read-only IPC/maintenance mounts.
+  // 2. Start real backend (with --restart always to verify -previous- restart isolation & rollback restoration),
+  //    web, and dedicated updater containers using Compose labels & read-only IPC/maintenance mounts.
   await docker(
     'run', '-d', '--name', backendName,
+    '--restart', 'always',
     '--network', netName, '--network-alias', 'rustdesk-console',
     '-p', `127.0.0.1:${apiHostPort}:3000`,
     '-l', `com.docker.compose.project=${project}`,
@@ -321,6 +337,7 @@ test('real Docker Engine: maintenance fence HTTP 503, contract guardrails, upgra
     })().catch(e=>{console.error(e);process.exit(1);})`,
   );
   const disc = JSON.parse(discOut);
+  testInstallationId = disc.installation?.installationId ?? null;
   assert.match(disc.apiVer, /^1\.\d+$/, `Expected negotiated Docker API version, got ${disc.apiVer}`);
   assert.deepEqual(disc.blockers, [], `Expected zero blockers on healthy real stack, got ${JSON.stringify(disc.blockers)}`);
 
@@ -531,9 +548,14 @@ test('real Docker Engine: maintenance fence HTTP 503, contract guardrails, upgra
   const { jobId: crashJobId, planId: crashPlanId, crashedAfterCreateId } = crashRes.data;
   const planPrefix = crashPlanId.slice(0, 12);
 
-  // Prove the real Docker daemon has the orphaned new container occupying liveName, old container at -previous-, and NO backend entry in docker-created!
+  // Prove the real Docker daemon has the orphaned new container occupying liveName, old container at -previous- with RestartPolicy=no, and NO backend entry in docker-created!
   assert.equal(await docker('inspect', '-f', '{{.Id}}', backendName), crashedAfterCreateId);
   assert.equal(await docker('inspect', '-f', '{{.Id}}', `${backendName}-previous-${planPrefix}`), origBackendId);
+  assert.equal(
+    await docker('inspect', '-f', '{{.HostConfig.RestartPolicy.Name}}', `${backendName}-previous-${planPrefix}`),
+    'no',
+    'Retained -previous- backend must have RestartPolicy set to no so daemon reboot cannot revive it',
+  );
   const createdCheck = await docker(
     'run', '--rm', '-v', `${stateVol}:/var/lib/rustdesk-console-updater:ro`,
     '--entrypoint', 'node', baseImage, '-e',
@@ -576,6 +598,11 @@ test('real Docker Engine: maintenance fence HTTP 503, contract guardrails, upgra
   assert.equal(recoveredJob?.view.resultCode, 'RESTORED');
   assert.equal(await docker('inspect', '-f', '{{.Id}}', backendName), origBackendId);
   assert.equal(await docker('inspect', '-f', '{{.State.Running}}', backendName), 'true');
+  assert.equal(
+    await docker('inspect', '-f', '{{.HostConfig.RestartPolicy.Name}}', backendName),
+    'always',
+    'Original backend RestartPolicy must be restored to always after rollback',
+  );
   assert.equal(await docker('inspect', '-f', '{{.Id}}', webName), origWebId);
   assert.equal(await docker('inspect', '-f', '{{.State.Running}}', webName), 'true');
   assert.equal(await dockerQuiet('inspect', '-f', '{{.Id}}', crashedAfterCreateId), '', 'Orphaned created container must be removed');
@@ -592,6 +619,11 @@ test('real Docker Engine: maintenance fence HTTP 503, contract guardrails, upgra
   assert.equal(rollbackRes.data.resultCode, 'RESTORED');
   assert.equal(await docker('inspect', '-f', '{{.Id}}', backendName), origBackendId);
   assert.equal(await docker('inspect', '-f', '{{.State.Running}}', backendName), 'true');
+  assert.equal(
+    await docker('inspect', '-f', '{{.HostConfig.RestartPolicy.Name}}', backendName),
+    'always',
+    'Original backend RestartPolicy must be restored to always after rollback',
+  );
   const sentinelAfterRollback = await docker(
     'exec', updaterName, 'node', '-e',
     `const sqlite3=require("sqlite3");const db=new sqlite3.Database("/data/rustdesk-console.db",sqlite3.OPEN_READONLY);db.get("SELECT v FROM ci_sentinel WHERE k='phase'",(e,r)=>{if(e){console.error(e);process.exit(1);}console.log(r?.v||"");db.close();});`,
@@ -605,6 +637,20 @@ test('real Docker Engine: maintenance fence HTTP 503, contract guardrails, upgra
   assert.equal(await docker('inspect', '-f', '{{.Image}}', backendName), backendV2Id);
   assert.equal(await docker('inspect', '-f', '{{.Image}}', webName), webV2Id);
   assert.equal(await docker('inspect', '-f', '{{.Image}}', updaterName), backendV2Id);
+  assert.equal(
+    await docker('inspect', '-f', '{{.HostConfig.RestartPolicy.Name}}', backendName),
+    'always',
+    'Upgraded backend must preserve user restart: always policy',
+  );
+  const retainedPrevPolicy = await dockerQuiet(
+    'inspect',
+    '-f',
+    '{{.HostConfig.RestartPolicy.Name}}',
+    `${backendName}-previous-${upgradeRes.data.planId.slice(0, 12)}`,
+  );
+  if (retainedPrevPolicy) {
+    assert.equal(retainedPrevPolicy, 'no');
+  }
   assert.equal(await docker('image', 'inspect', '-f', '{{.Id}}', `${backendRepo}:latest`), backendV2Id);
   assert.equal(await docker('image', 'inspect', '-f', '{{.Id}}', `${webRepo}:latest`), webV2Id);
 

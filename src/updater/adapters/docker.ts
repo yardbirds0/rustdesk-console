@@ -29,6 +29,7 @@ import {
   replacementConfig,
   targetImageReference,
   usesLatestTag,
+  validateContainerApiCompatibility,
 } from './docker-engine';
 import {
   type DiscoveredDockerContext,
@@ -311,10 +312,8 @@ export class DockerDeployment implements DeploymentAdapter {
 
     const current = await this.engine.inspect(liveName);
     this.assertRecordedIdentity(role, current, 'CONFIGURATION_DRIFT');
-    if (stopBeforeRename) await this.engine.stop(current.Id);
-    const oldImage = await this.engine
-      .image(current.Image)
-      .catch(() => ({ Id: current.Image, Config: {} }));
+    const apiVersion = await this.engine.apiVersion();
+    const oldImage = await this.engine.image(current.Image);
     const createSpec = replacementConfig(
       current,
       oldImage.Config ?? {},
@@ -322,6 +321,7 @@ export class DockerDeployment implements DeploymentAdapter {
       nextImageRef,
       {
         nextImageId: verifiedImageId,
+        apiVersion,
         extraLabels: {
           [INSTALLATION_LABEL]: this.installation.installationId,
           [UPDATE_PLAN_LABEL]: planId,
@@ -341,11 +341,14 @@ export class DockerDeployment implements DeploymentAdapter {
         `The backup ${role} container name is already occupied by an unrelated container.`,
       );
     }
-    // Persist creation intent BEFORE renaming/creating so response loss or a
-    // crash before `docker-created` is written remains durably recoverable.
+    // Persist creation intent (including original RestartPolicy and networks)
+    // BEFORE mutating/renaming so response loss or a crash remains recoverable.
     const createIntents = await readOptionalJson<
       Partial<Record<ManagedRole, CreateIntentEntry>>
     >(this.planStatePath('docker-create-intent', planId), {});
+    const originalRestartPolicy = current.HostConfig?.RestartPolicy
+      ? structuredClone(current.HostConfig.RestartPolicy)
+      : undefined;
     createIntents[role] = {
       installationId: this.installation.installationId,
       planId,
@@ -354,11 +357,22 @@ export class DockerDeployment implements DeploymentAdapter {
       prevName,
       originalId: current.Id,
       expectedImageId: verifiedImageId,
+      ...(originalRestartPolicy ? { originalRestartPolicy } : {}),
+      originalNetworks: structuredClone(
+        current.NetworkSettings?.Networks ?? {},
+      ),
     };
     await atomicWrite(
       this.planStatePath('docker-create-intent', planId),
       createIntents,
     );
+    if (stopBeforeRename) await this.engine.stop(current.Id);
+    // Disable automatic restart on the retained `-previous-` container so a
+    // daemon or host reboot cannot revive `restart: always` containers alongside
+    // the new deployment; rollback restores `originalRestartPolicy`.
+    if (originalRestartPolicy?.Name && originalRestartPolicy.Name !== 'no') {
+      await this.engine.updateRestartPolicy(current.Id, { Name: 'no' });
+    }
     // Rename BEFORE detaching networks so `restoreDeployment` always finds `prevName`.
     await this.engine.rename(current.Id, prevName);
     await this.engine.detachNetworks(current);
@@ -403,6 +417,23 @@ export class DockerDeployment implements DeploymentAdapter {
     } = params;
     const prevName = `${liveName}-previous-${planId.slice(0, 12)}`;
     const recorded = origDocker ? this.roleRecordedIds(role, origDocker) : {};
+    const intents = await readOptionalJson<
+      Partial<Record<ManagedRole, CreateIntentEntry>>
+    >(this.planStatePath('docker-create-intent', planId), {});
+    const intent = intents[role];
+    const restoreRestartPolicyIfNeeded = async (
+      containerId: string,
+    ): Promise<void> => {
+      if (
+        intent?.originalRestartPolicy?.Name &&
+        intent.originalRestartPolicy.Name !== 'no'
+      ) {
+        await this.engine.updateRestartPolicy(
+          containerId,
+          intent.originalRestartPolicy,
+        );
+      }
+    };
     const previous = await this.engine.find(prevName);
     if (previous) {
       if (recorded.id) {
@@ -434,9 +465,12 @@ export class DockerDeployment implements DeploymentAdapter {
         await this.engine.remove(current.Id);
       }
       await this.engine.rename(previous.Id, liveName);
+      await restoreRestartPolicyIfNeeded(previous.Id);
       await this.engine.restoreNetworks(
         previous,
-        recorded.networks ?? previous.NetworkSettings?.Networks,
+        recorded.networks ??
+          intent?.originalNetworks ??
+          previous.NetworkSettings?.Networks,
       );
       if (startAfterRestore) await this.engine.start(previous.Id);
       return true;
@@ -462,9 +496,12 @@ export class DockerDeployment implements DeploymentAdapter {
         `Cannot restore previous data against a ${role} container running a different image.`,
       );
     }
+    await restoreRestartPolicyIfNeeded(current.Id);
     await this.engine.restoreNetworks(
       current,
-      recorded.networks ?? current.NetworkSettings?.Networks,
+      recorded.networks ??
+        intent?.originalNetworks ??
+        current.NetworkSettings?.Networks,
     );
     if (startAfterRestore && !current.State.Running) {
       await this.engine.start(current.Id);
@@ -499,12 +536,22 @@ export class DockerDeployment implements DeploymentAdapter {
     }
     try {
       this.assertMutationAllowed();
+      const apiVersion = await this.engine.apiVersion();
       const inspected: Partial<Record<ManagedRole, DockerContainer>> = {};
       for (const role of this.managedRoles()) {
         const container = await this.engine.inspect(
           this.roleContainerName(role),
         );
         inspected[role] = container;
+        const apiIncompat = validateContainerApiCompatibility(
+          container,
+          apiVersion,
+        );
+        assert(
+          !apiIncompat,
+          'DOCKER_API_FEATURE_UNSUPPORTED',
+          `The ${role} container configuration is incompatible with the host Docker daemon: ${apiIncompat}`,
+        );
         const orchestrator = detectUnsupportedOrchestrator(container);
         assert(
           !orchestrator,

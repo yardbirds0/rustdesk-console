@@ -228,12 +228,12 @@ export async function inspectLegacyJobs(stateDir) {
     entries = await fs.readdir(join(stateDir, 'jobs'));
   } catch (error) {
     if (error && typeof error === 'object' && error.code === 'ENOENT') {
-      return { status: 'ok', current: null };
+      return { status: 'ok', current: null, unreadableFiles: [] };
     }
-    return { status: 'unreadable', current: null };
+    return { status: 'unreadable', current: null, unreadableFiles: ['jobs'] };
   }
   const records = [];
-  let unreadable = false;
+  const unreadableFiles = [];
   for (const name of entries) {
     if (!name.endsWith('.json') || !UUID.test(name.replace(/\.json$/, ''))) {
       continue;
@@ -241,7 +241,7 @@ export async function inspectLegacyJobs(stateDir) {
     const res = await readJsonStrict(join(stateDir, 'jobs', name));
     if (res.status === 'missing') continue;
     if (res.status === 'error' || !res.value?.view?.jobId || !res.value?.view?.createdAt) {
-      unreadable = true;
+      unreadableFiles.push(name);
       continue;
     }
     records.push(res.value);
@@ -252,12 +252,17 @@ export async function inspectLegacyJobs(stateDir) {
   const active = records.find(
     (record) => !TERMINAL_STATUSES.has(record.view.status),
   );
-  if (unreadable && !active) {
-    return { status: 'unreadable', current: records[0] ?? null };
+  if (unreadableFiles.length > 0 && !active) {
+    return {
+      status: 'unreadable',
+      current: records[0] ?? null,
+      unreadableFiles,
+    };
   }
   return {
-    status: unreadable ? 'unreadable' : 'ok',
+    status: unreadableFiles.length > 0 ? 'unreadable' : 'ok',
     current: active ?? records[0] ?? null,
+    unreadableFiles,
   };
 }
 
@@ -707,16 +712,28 @@ export async function runComposeBootstrap(options = {}) {
     let legacyWorkerStalled = false;
     let stalledLogged = false;
 
-    const initialState = await inspectLegacyJobs(context.stateDir);
+    let latestState = await inspectLegacyJobs(context.stateDir);
     const shouldStayInStandby = (state) =>
       state.status === 'unreadable' || isPendingLegacyComposeJob(state.current);
-    if (shouldStayInStandby(initialState)) {
+    if (shouldStayInStandby(latestState)) {
       activeServer = await startLegacyCompatServer({
         ...options,
         socketPath: context.socketPath,
         stateDir: context.stateDir,
         installationFile: context.installationFile,
         getStandbyBlocker: (current, ctx) => {
+          if (
+            latestState.status === 'unreadable' &&
+            !isPendingLegacyComposeJob(current)
+          ) {
+            const files = latestState.unreadableFiles?.length
+              ? ` (${latestState.unreadableFiles.join(', ')})`
+              : '';
+            return {
+              code: 'STATE_UNREADABLE',
+              message: `One or more updater job records in updater-state/jobs are unreadable${files}. Inspect or fix the corrupt file before handing over to the new updater daemon.`,
+            };
+          }
           if (current?.view?.status === 'recovery_required') {
             return buildLegacyRecoveryBlocker(current, ctx, false);
           }
@@ -727,15 +744,16 @@ export async function runComposeBootstrap(options = {}) {
         },
       });
       log(
-        initialState.status === 'unreadable'
-          ? 'Legacy Compose updater standby active; waiting for unreadable job state to become readable.'
-          : initialState.current?.view?.status === 'recovery_required'
-            ? buildLegacyRecoveryBlocker(initialState.current, context, false)
+        latestState.status === 'unreadable'
+          ? `Legacy Compose updater standby active; unreadable job record(s): ${(latestState.unreadableFiles ?? []).join(', ')}.`
+          : latestState.current?.view?.status === 'recovery_required'
+            ? buildLegacyRecoveryBlocker(latestState.current, context, false)
                 .message
             : 'Legacy Compose updater handover standby active; waiting for active legacy job to finish.',
       );
       while (!stopRequested) {
         const currentState = await inspectLegacyJobs(context.stateDir);
+        latestState = currentState;
         if (!shouldStayInStandby(currentState)) break;
         const activeRecord = currentState.current;
         if (

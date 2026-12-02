@@ -115,7 +115,12 @@ async function serveControlLoop(params: {
   const shutdown = () => {
     clearInterval(timer);
     server.close(() => {
-      void releaseLock().finally(() => process.exit(0));
+      const unlinkSocket = socketPath.startsWith('\\\\.\\pipe\\')
+        ? Promise.resolve()
+        : fs.unlink(socketPath).catch(() => undefined);
+      void unlinkSocket
+        .then(() => releaseLock())
+        .finally(() => process.exit(0));
     });
   };
   process.once('SIGTERM', shutdown);

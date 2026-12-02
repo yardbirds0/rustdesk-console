@@ -62,14 +62,16 @@ When the `updater` profile is enabled:
 4. During switching, the helper stops `web` and `backend`, backs up SQLite (via
    the bundled SQLite online backup API) or MySQL plus business files in
    `DATA_DIR` (leaving co-deployed `hbbs`/`hbbr` `data/server` and
-   `data/server-relay` untouched), renames old containers to
-   `<name>-previous-<planPrefix>`, creates replacement containers directly from
-   the verified immutable repo digest while preserving user environment
-   overrides, fixed port bindings, mounts, Compose labels, and networks,
-   verifies live health, static assets, and updater IPC, updates `updater`
-   itself when needed, synchronizes local `:latest` tags on commit, and cleans
-   up finished helper containers on completion (or rolls back containers,
-   `:latest` tags, and data on failure).
+   `data/server-relay` untouched), disables automatic restart (`RestartPolicy: no`)
+   on retained `<name>-previous-<planPrefix>` containers so a daemon or host
+   reboot cannot revive `restart: always` instances alongside the new release,
+   creates replacement containers directly from the verified immutable repo
+   digest while preserving identified user differences and adopting new image
+   defaults (environment overrides, fixed port bindings, mounts, Compose labels,
+   and networks), verifies live health, static assets, and updater IPC, updates
+   `updater` itself when needed, synchronizes local `:latest` tags on commit,
+   and cleans up finished helper containers on completion (or rolls back
+   containers, original restart policies, `:latest` tags, and data on failure).
 
 Because the `updater` profile manages live container runtime state and
 intentionally does not mount or rewrite external declarative Compose files or
@@ -93,22 +95,40 @@ managed updates enforce the following preflight requirements:
   exact same `updater-maintenance` and `updater-ipc` storage sources as
   `updater`, both **read-only** (`:ro`). Neither `rustdesk-console` nor
   `rustdesk-console-web` may mount `updater-state` (or any path/subpath
-  overlapping it) or `/var/run/docker.sock`.
+  overlapping it) or `/var/run/docker.sock`. Additional nested mounts inside
+  `DATA_DIR` (such as bind-mounting a database file or subdirectory separately
+  under `/data`) are blocked in preflight so backup and rollback always operate
+  on the exact live business storage.
 - Published host ports must be fixed (ephemeral/dynamic published ports such as
   `-P` or `HostPort: ""` are blocked in preflight so container recreation cannot
   silently change exposed host ports).
 - Managed containers must not use `AutoRemove` (`--rm`); both preflight and
   pre-shutdown checks block `AutoRemove` containers before stopping any service.
-- Standalone Linux Docker Engine (API `1.41` or newer, negotiated automatically
-  via `/version`) / Docker Compose is required; Docker Swarm, Kubernetes, and
-  Nomad workloads, as well as cross-container references (`network_mode`,
-  `ipc`, `pid` set to `container:...`, or `volumes_from`) targeting replaced
-  managed containers, are blocked in preflight.
+- Standalone Linux Docker Engine (baseline API `1.41+`, negotiated
+  automatically via `/version` up to the tested `1.52` contract or the daemon's
+  `MinAPIVersion`; specific features depend on the daemon API level — for
+  example, per-endpoint static MAC requires `1.44+`, `VolumeOptions.Subpath`
+  requires `1.45+`, and endpoint `GwPriority` requires `1.48+`) / Docker Compose
+  is required. Docker Swarm, Kubernetes, Nomad, and cross-container references
+  (`network_mode`, `ipc`, `pid` set to `container:...`, or `volumes_from`)
+  targeting replaced managed containers are blocked in preflight.
+- Outbound proxy users must configure `HTTPS_PROXY` (or `https_proxy`);
+  `HTTP_PROXY` and `ALL_PROXY` are stripped by the updater bootstrap so release
+  requests only use HTTPS proxies.
 
 Using Docker named volumes (`updater-state`, `updater-ipc`,
 `updater-maintenance`) avoids host long-path issues for the Unix control socket
 in the default template; Linux's Unix domain socket path length limit still
 applies when legacy bind layouts or custom host socket paths are used.
+
+> [!WARNING]
+> Named volumes (`updater-state`, `updater-ipc`, `updater-maintenance`) are
+> scoped to the Compose project name and stored under Docker's data root
+> (typically `/var/lib/docker/volumes/`). Running `docker compose down -v`,
+> renaming the Compose project directory, or changing `-p <project>` will delete
+> or detach `updater-state` (including job journals and recovery backups). Keep
+> the project name stable and never run `down -v` while an update or recovery is
+> incomplete.
 
 | Path / Volume                                                 | Purpose                                                                     |
 | ------------------------------------------------------------- | --------------------------------------------------------------------------- |
@@ -284,9 +304,20 @@ docker run --rm \
   --system-update-mode=recover --job-id='<JOB_UUID>'
 ```
 
-For a legacy `1.12.x` compatibility deployment, mount
-`-v "${CONSOLE_INSTALL_DIR}:${CONSOLE_INSTALL_DIR}"` and `/var/run/docker.sock`
-with `-e "SYSTEM_UPDATE_STATE_DIR=${CONSOLE_INSTALL_DIR}/updater-state" --system-update-mode=recover --job-id="<JOB_UUID>"`.
+For a legacy `1.12.x` compatibility deployment (where the interrupted job was
+created by a `1.12.x` Compose updater), recover with the **original `1.12.x`
+backend/worker image** and pass `SYSTEM_UPDATE_INSTALLATION` (not
+`SYSTEM_UPDATE_STATE_DIR`):
+
+```bash
+docker run --rm \
+  -v /var/run/docker.sock:/var/run/docker.sock \
+  -v "${CONSOLE_INSTALL_DIR}:${CONSOLE_INSTALL_DIR}" \
+  -e "SYSTEM_UPDATE_INSTALLATION=${CONSOLE_INSTALL_DIR}/updater-state/installation.json" \
+  '<original-1.12-image-digest>' \
+  --system-update-mode=recover --job-id='<JOB_UUID>'
+```
+
 If the installation uses a custom Docker socket path instead of
 `/var/run/docker.sock`, mount that socket at its in-container path and pass
 `-e "DOCKER_SOCKET=<in-container-socket-path>"`.
