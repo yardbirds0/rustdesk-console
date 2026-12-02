@@ -2,6 +2,10 @@ import { request as httpRequest } from 'node:http';
 import { Component } from '../contracts';
 import { assert, UpdateError } from '../errors';
 import {
+  API_VERSION_ENDPOINT_MAC,
+  API_VERSION_GW_PRIORITY,
+  API_VERSION_VOLUME_SUBPATH,
+  compareDockerApiVersions,
   containerFingerprint,
   type DockerConfig,
   type DockerContainer,
@@ -12,9 +16,13 @@ import {
   type DockerImage,
   type DockerMount,
   hasDynamicPublishedPorts,
+  MAX_TESTED_DOCKER_API_VERSION,
+  MIN_DOCKER_API_VERSION,
   networkEndpoint,
+  parseDockerApiVersion,
   replacementConfig,
   type ReplacementConfigOptions,
+  validateContainerApiCompatibility,
 } from './docker-container-config';
 import {
   buildPullPath,
@@ -28,16 +36,23 @@ import {
 } from './docker-registry';
 
 export {
+  API_VERSION_ENDPOINT_MAC,
+  API_VERSION_GW_PRIORITY,
+  API_VERSION_VOLUME_SUBPATH,
   buildPullPath,
+  compareDockerApiVersions,
   containerFingerprint,
   DEFAULT_ACR_DOMAIN,
   hasDynamicPublishedPorts,
+  MAX_TESTED_DOCKER_API_VERSION,
+  MIN_DOCKER_API_VERSION,
   networkEndpoint,
   parseOfficialImage,
   replacementConfig,
   resolvePlatformDigestFromGhcrIndex,
   targetImageReference,
   usesLatestTag,
+  validateContainerApiCompatibility,
 };
 export type {
   DockerConfig,
@@ -109,9 +124,6 @@ function buildHttpError(
 const MAX_NDJSON_LINE_BYTES = 1024 * 1024;
 const MAX_ERROR_BODY_BYTES = 64 * 1024;
 
-export const MIN_DOCKER_API_VERSION = '1.41';
-export const PREFERRED_DOCKER_API_VERSION = '1.44';
-
 export interface DockerVersionInfo {
   ApiVersion?: string;
   MinAPIVersion?: string;
@@ -120,45 +132,30 @@ export interface DockerVersionInfo {
   Arch?: string;
 }
 
-function parseApiVersion(version?: string): [number, number] | null {
-  if (!version) return null;
-  const match = /^(\d+)\.(\d+)$/.exec(version.trim());
-  if (!match) return null;
-  return [Number(match[1]), Number(match[2])];
-}
-
-function compareApiVersions(left: string, right: string): number {
-  const a = parseApiVersion(left);
-  const b = parseApiVersion(right);
-  if (!a || !b) return 0;
-  if (a[0] !== b[0]) return a[0] - b[0];
-  return a[1] - b[1];
-}
-
 export function negotiateDockerApiVersion(info: DockerVersionInfo): string {
   const serverApi = info.ApiVersion?.trim();
   assert(
-    serverApi && parseApiVersion(serverApi),
+    serverApi && parseDockerApiVersion(serverApi),
     'DOCKER_API_UNSUPPORTED',
     'Docker daemon did not report a supported Engine API version.',
   );
   assert(
-    compareApiVersions(serverApi, MIN_DOCKER_API_VERSION) >= 0,
+    compareDockerApiVersions(serverApi, MIN_DOCKER_API_VERSION) >= 0,
     'DOCKER_API_UNSUPPORTED',
     `Automatic Docker updates require Docker Engine API ${MIN_DOCKER_API_VERSION} or newer (daemon reported ${serverApi}).`,
   );
-  let target = PREFERRED_DOCKER_API_VERSION;
-  if (compareApiVersions(target, serverApi) > 0) {
-    target = serverApi;
-  }
+  let target =
+    compareDockerApiVersions(serverApi, MAX_TESTED_DOCKER_API_VERSION) > 0
+      ? MAX_TESTED_DOCKER_API_VERSION
+      : serverApi;
   const serverMin = info.MinAPIVersion?.trim();
-  if (serverMin && parseApiVersion(serverMin)) {
+  if (serverMin && parseDockerApiVersion(serverMin)) {
     assert(
-      compareApiVersions(serverMin, serverApi) <= 0,
+      compareDockerApiVersions(serverMin, serverApi) <= 0,
       'DOCKER_API_UNSUPPORTED',
       'Docker daemon reported an invalid Engine API version range.',
     );
-    if (compareApiVersions(target, serverMin) < 0) {
+    if (compareDockerApiVersions(target, serverMin) < 0) {
       target = serverMin;
     }
   }
@@ -406,9 +403,10 @@ export class DockerEngine {
           }
         };
 
-        response.on('data', (chunk: Buffer) => {
+        response.setEncoding('utf8');
+        response.on('data', (chunk: string) => {
           if (settled) return;
-          remainder += chunk.toString('utf8');
+          remainder += chunk;
           let newlineIdx = remainder.indexOf('\n');
           while (newlineIdx >= 0) {
             const line = remainder.slice(0, newlineIdx);
@@ -617,6 +615,8 @@ export class DockerEngine {
       await this.call(
         'POST',
         `/containers/${encodeURIComponent(name)}/stop?t=${timeoutSeconds}`,
+        undefined,
+        Math.max(120_000, (timeoutSeconds + 30) * 1000),
       );
     }
     const after = await this.inspect(name);
@@ -625,6 +625,15 @@ export class DockerEngine {
       'SERVICES_STILL_WRITING',
       'The Docker container did not stop within the shutdown window.',
     );
+  }
+
+  async updateRestartPolicy(
+    name: string,
+    restartPolicy: { Name: string; MaximumRetryCount?: number },
+  ): Promise<void> {
+    await this.call('POST', `/containers/${encodeURIComponent(name)}/update`, {
+      RestartPolicy: restartPolicy,
+    });
   }
 
   async start(name: string): Promise<void> {

@@ -13,13 +13,14 @@ import {
   DockerEngine,
   type DockerVersionInfo,
   hasDynamicPublishedPorts,
+  MAX_TESTED_DOCKER_API_VERSION,
   MIN_DOCKER_API_VERSION,
   negotiateDockerApiVersion,
   parseOfficialImage,
-  PREFERRED_DOCKER_API_VERSION,
   replacementConfig,
   resolvePlatformDigestFromGhcrIndex,
   usesLatestTag,
+  validateContainerApiCompatibility,
 } from './docker-engine';
 
 describe('DockerEngine API client and container replacement config', () => {
@@ -151,7 +152,7 @@ describe('DockerEngine API client and container replacement config', () => {
     expect(requests).toHaveLength(3);
     expect(requests[0].url).toBe('/version');
     expect(requests[1].url).toBe(
-      '/v1.44/containers/create?name=console-backend',
+      '/v1.52/containers/create?name=console-backend',
     );
     expect(requests[1].body).toMatchObject({
       HostConfig: { NetworkMode: 'proj_rustdesk' },
@@ -170,7 +171,7 @@ describe('DockerEngine API client and container replacement config', () => {
         ).NetworkingConfig.EndpointsConfig,
       ),
     ).toEqual(['proj_rustdesk']);
-    expect(requests[2].url).toBe('/v1.44/networks/proj_default/connect');
+    expect(requests[2].url).toBe('/v1.52/networks/proj_default/connect');
     expect(requests[2].body).toEqual({
       Container: 'new-container-id',
       EndpointConfig: { Aliases: ['rustdesk-console'] },
@@ -860,16 +861,29 @@ describe('DockerEngine API client and container replacement config', () => {
 
   test('negotiates Docker Engine API version against daemon capabilities and enforces minimum contract', async () => {
     expect(MIN_DOCKER_API_VERSION).toBe('1.41');
-    expect(PREFERRED_DOCKER_API_VERSION).toBe('1.44');
+    expect(MAX_TESTED_DOCKER_API_VERSION).toBe('1.52');
     expect(
       negotiateDockerApiVersion({ ApiVersion: '1.52', MinAPIVersion: '1.44' }),
-    ).toBe('1.44');
+    ).toBe('1.52');
+    expect(
+      negotiateDockerApiVersion({ ApiVersion: '1.56', MinAPIVersion: '1.40' }),
+    ).toBe('1.52');
+    expect(
+      negotiateDockerApiVersion({ ApiVersion: '1.51', MinAPIVersion: '1.24' }),
+    ).toBe('1.51');
+    expect(
+      negotiateDockerApiVersion({ ApiVersion: '1.43', MinAPIVersion: '1.12' }),
+    ).toBe('1.43');
     expect(
       negotiateDockerApiVersion({ ApiVersion: '1.41', MinAPIVersion: '1.12' }),
     ).toBe('1.41');
+    // Future 2.0 daemon still supporting 1.52 stays on tested 1.52; if MinAPIVersion exceeds 1.52, auto-floats.
     expect(
-      negotiateDockerApiVersion({ ApiVersion: '1.55', MinAPIVersion: '1.48' }),
-    ).toBe('1.48');
+      negotiateDockerApiVersion({ ApiVersion: '2.0', MinAPIVersion: '1.44' }),
+    ).toBe('1.52');
+    expect(
+      negotiateDockerApiVersion({ ApiVersion: '2.5', MinAPIVersion: '2.0' }),
+    ).toBe('2.0');
     expect(() =>
       negotiateDockerApiVersion({ ApiVersion: '1.40', MinAPIVersion: '1.12' }),
     ).toThrow(/1\.41 or newer/);
@@ -878,7 +892,7 @@ describe('DockerEngine API client and container replacement config', () => {
     ).toThrow(/invalid Engine API version range/);
     expect(() => negotiateDockerApiVersion({})).toThrow(/supported Engine API/);
 
-    // Older Synology-like daemon (1.41) -> caches /version once and prefixes /v1.41.
+    // Older Synology-like daemon (1.41) -> caches /version once, prefixes /v1.41, and supports updateRestartPolicy.
     const legacyEngine = await startMockDaemon(
       (_req, _body, res) => {
         res.setHeader('Content-Type', 'application/json');
@@ -887,12 +901,13 @@ describe('DockerEngine API client and container replacement config', () => {
       { ApiVersion: '1.41', MinAPIVersion: '1.12' },
     );
     await legacyEngine.info();
-    await legacyEngine.info();
+    await legacyEngine.updateRestartPolicy('old-console', { Name: 'no' });
     expect(requests.map((r) => r.url)).toEqual([
       '/version',
       '/v1.41/info',
-      '/v1.41/info',
+      '/v1.41/containers/old-console/update',
     ]);
+    expect(requests[2].body).toEqual({ RestartPolicy: { Name: 'no' } });
     await new Promise<void>((resolveClose) =>
       server!.close(() => resolveClose()),
     );
@@ -907,5 +922,125 @@ describe('DockerEngine API client and container replacement config', () => {
       code: 'DOCKER_API_UNSUPPORTED',
     });
     expect(requests.map((r) => r.url)).toEqual(['/version']);
+  });
+
+  test('adapts MacAddress, Subpath, and GwPriority to negotiated API version (1.41-1.43 vs 1.44+ vs 1.48+)', () => {
+    const multiNetMacContainer: DockerContainer = {
+      Id: 'abcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890',
+      Name: '/dsm-console',
+      Image: 'sha256:old',
+      State: { Running: true },
+      Config: {
+        Image: 'databk/rustdesk-console:latest',
+        MacAddress: '02:42:ac:11:00:55',
+      },
+      HostConfig: {
+        NetworkMode: 'proj_macvlan',
+      },
+      Mounts: [],
+      NetworkSettings: {
+        Networks: {
+          proj_default: { Aliases: ['rustdesk-console'] },
+          proj_macvlan: {
+            Aliases: ['rustdesk-console'],
+            MacAddress: '02:42:ac:11:00:55',
+          },
+        },
+      },
+    };
+
+    // On DSM 7.1/7.2 (API 1.41 / 1.43), static MAC MUST stay in top-level Config.MacAddress and NOT endpoint.
+    const dsmSpec = replacementConfig(
+      multiNetMacContainer,
+      {},
+      {},
+      'databk/rustdesk-console@sha256:new',
+      { apiVersion: '1.43' },
+    );
+    expect(dsmSpec.MacAddress).toBe('02:42:ac:11:00:55');
+    expect(
+      dsmSpec.NetworkingConfig?.EndpointsConfig.proj_macvlan.MacAddress,
+    ).toBeUndefined();
+
+    // On API >= 1.44 (including multi-network), legacy MAC migrates to the primary NetworkMode endpoint.
+    const modernSpec = replacementConfig(
+      multiNetMacContainer,
+      {},
+      {},
+      'databk/rustdesk-console@sha256:new',
+      { apiVersion: '1.52' },
+    );
+    expect(modernSpec.MacAddress).toBeUndefined();
+    expect(
+      modernSpec.NetworkingConfig?.EndpointsConfig.proj_macvlan.MacAddress,
+    ).toBe('02:42:ac:11:00:55');
+    expect(
+      modernSpec.NetworkingConfig?.EndpointsConfig.proj_default.MacAddress,
+    ).toBeUndefined();
+
+    // Subpath requires API >= 1.45; GwPriority requires API >= 1.48.
+    const subpathContainer: DockerContainer = {
+      ...multiNetMacContainer,
+      HostConfig: {
+        ...multiNetMacContainer.HostConfig,
+        Mounts: [
+          {
+            Type: 'volume',
+            Source: 'shared-vol',
+            Target: '/data',
+            VolumeOptions: { Subpath: 'console' },
+          },
+        ],
+      },
+    };
+    expect(validateContainerApiCompatibility(subpathContainer, '1.44')).toMatch(
+      /Subpath requires Docker Engine API 1\.45/,
+    );
+    expect(
+      validateContainerApiCompatibility(subpathContainer, '1.45'),
+    ).toBeNull();
+
+    const gwContainer: DockerContainer = {
+      ...multiNetMacContainer,
+      NetworkSettings: {
+        Networks: {
+          proj_default: { GwPriority: 10 },
+          proj_macvlan: { GwPriority: 0 },
+        },
+      },
+    };
+    expect(validateContainerApiCompatibility(gwContainer, '1.47')).toMatch(
+      /GwPriority requires Docker Engine API 1\.48/,
+    );
+    expect(validateContainerApiCompatibility(gwContainer, '1.48')).toBeNull();
+    const gwSpec = replacementConfig(
+      gwContainer,
+      {},
+      {},
+      'databk/rustdesk-console@sha256:new',
+      { apiVersion: '1.48' },
+    );
+    expect(
+      gwSpec.NetworkingConfig?.EndpointsConfig.proj_default.GwPriority,
+    ).toBe(10);
+
+    // Stopped container with distinct static MACs across two networks cannot be represented below API 1.44.
+    const dualMacStopped: DockerContainer = {
+      ...multiNetMacContainer,
+      State: { Running: false, Status: 'exited' },
+      Config: { Image: 'databk/rustdesk-console:latest' },
+      NetworkSettings: {
+        Networks: {
+          net_a: { MacAddress: '02:42:ac:11:00:11' },
+          net_b: { MacAddress: '02:42:ac:11:00:22' },
+        },
+      },
+    };
+    expect(validateContainerApiCompatibility(dualMacStopped, '1.43')).toMatch(
+      /multiple networks require Docker Engine API 1\.44/,
+    );
+    expect(
+      validateContainerApiCompatibility(dualMacStopped, '1.44'),
+    ).toBeNull();
   });
 });

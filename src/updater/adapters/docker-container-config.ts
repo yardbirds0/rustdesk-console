@@ -105,9 +105,34 @@ const BUILD_IDENTITY_LABELS = new Set([
   'org.opencontainers.image.revision',
 ]);
 
+export const MIN_DOCKER_API_VERSION = '1.41';
+export const MAX_TESTED_DOCKER_API_VERSION = '1.52';
+export const API_VERSION_ENDPOINT_MAC = '1.44';
+export const API_VERSION_VOLUME_SUBPATH = '1.45';
+export const API_VERSION_GW_PRIORITY = '1.48';
+
+export function parseDockerApiVersion(
+  version?: string,
+): [number, number] | null {
+  if (!version) return null;
+  const match = /^(\d+)\.(\d+)$/.exec(version.trim());
+  if (!match) return null;
+  return [Number(match[1]), Number(match[2])];
+}
+
+export function compareDockerApiVersions(left: string, right: string): number {
+  const a = parseDockerApiVersion(left);
+  const b = parseDockerApiVersion(right);
+  if (!a || !b) return 0;
+  if (a[0] !== b[0]) return a[0] - b[0];
+  return a[1] - b[1];
+}
+
 export interface ReplacementConfigOptions {
   nextImageId?: string;
   extraLabels?: Record<string, string>;
+  /** Negotiated Docker Engine API version (e.g. '1.41', '1.43', '1.52'). */
+  apiVersion?: string;
 }
 
 export function hasDynamicPublishedPorts(container: DockerContainer): boolean {
@@ -128,8 +153,12 @@ export function hasDynamicPublishedPorts(container: DockerContainer): boolean {
 export function networkEndpoint(
   container: DockerContainer,
   endpoint: DockerEndpoint,
+  options?: { includeMac?: boolean; includeGwPriority?: boolean },
 ): DockerEndpoint {
+  const includeMac = options?.includeMac ?? true;
+  const includeGwPriority = options?.includeGwPriority ?? true;
   const preserveMac =
+    includeMac &&
     Boolean(endpoint.MacAddress) &&
     (!container.State.Running ||
       endpoint.MacAddress === container.Config.MacAddress);
@@ -141,10 +170,50 @@ export function networkEndpoint(
     ),
     DriverOpts: endpoint.DriverOpts ?? undefined,
     ...(preserveMac ? { MacAddress: endpoint.MacAddress } : {}),
-    ...(typeof endpoint.GwPriority === 'number'
+    ...(includeGwPriority && typeof endpoint.GwPriority === 'number'
       ? { GwPriority: endpoint.GwPriority }
       : {}),
   };
+}
+
+export function validateContainerApiCompatibility(
+  container: DockerContainer,
+  apiVersion: string,
+): string | null {
+  if (!parseDockerApiVersion(apiVersion)) return null;
+  const hasSubpath = (container.HostConfig?.Mounts ?? []).some((mount) =>
+    Boolean(mount.VolumeOptions?.Subpath?.trim()),
+  );
+  if (
+    hasSubpath &&
+    compareDockerApiVersions(apiVersion, API_VERSION_VOLUME_SUBPATH) < 0
+  ) {
+    return `VolumeOptions.Subpath requires Docker Engine API ${API_VERSION_VOLUME_SUBPATH} or newer (negotiated ${apiVersion}).`;
+  }
+  const networks = Object.entries(
+    container.NetworkSettings?.Networks ?? {},
+  ).filter(([name]) => name !== 'host' && name !== 'none');
+  const hasNonZeroGwPriority = networks.some(
+    ([, ep]) => typeof ep?.GwPriority === 'number' && ep.GwPriority !== 0,
+  );
+  if (
+    hasNonZeroGwPriority &&
+    compareDockerApiVersions(apiVersion, API_VERSION_GW_PRIORITY) < 0
+  ) {
+    return `Network endpoint GwPriority requires Docker Engine API ${API_VERSION_GW_PRIORITY} or newer (negotiated ${apiVersion}).`;
+  }
+  if (compareDockerApiVersions(apiVersion, API_VERSION_ENDPOINT_MAC) < 0) {
+    const legacyMac = container.Config.MacAddress?.trim() || undefined;
+    const preservedEndpointMacs = networks
+      .map(([, ep]) => networkEndpoint(container, ep).MacAddress?.trim())
+      .filter((mac): mac is string => Boolean(mac));
+    const uniqueMacs = new Set<string>(preservedEndpointMacs);
+    if (legacyMac) uniqueMacs.add(legacyMac);
+    if (preservedEndpointMacs.length > 1 || uniqueMacs.size > 1) {
+      return `Per-endpoint static MAC addresses across multiple networks require Docker Engine API ${API_VERSION_ENDPOINT_MAC} or newer (negotiated ${apiVersion}).`;
+    }
+  }
+  return null;
 }
 
 export function containerFingerprint(container: DockerContainer): unknown {
@@ -297,9 +366,30 @@ export function replacementConfig(
   image: string,
   options?: ReplacementConfigOptions,
 ): DockerCreate {
+  if (options?.apiVersion) {
+    const incompatibility = validateContainerApiCompatibility(
+      container,
+      options.apiVersion,
+    );
+    assert(
+      !incompatibility,
+      'DOCKER_API_FEATURE_UNSUPPORTED',
+      incompatibility ??
+        'Container configuration is incompatible with the Docker Engine API version.',
+    );
+  }
+  const supportsEndpointMac =
+    !options?.apiVersion ||
+    compareDockerApiVersions(options.apiVersion, API_VERSION_ENDPOINT_MAC) >= 0;
+  const supportsGwPriority =
+    !options?.apiVersion ||
+    compareDockerApiVersions(options.apiVersion, API_VERSION_GW_PRIORITY) >= 0;
+
   const config = structuredClone(container.Config);
   const legacyMac = config.MacAddress?.trim() || undefined;
-  // Deprecated on Docker Engine 28+ (API v1.52+ returns 400 Bad Request).
+  // Top-level Config.MacAddress is deprecated on Docker Engine 29+ (API v1.52+ returns 400).
+  // API >= 1.44 configures MAC per endpoint; API 1.41-1.43 (e.g. DSM 7.1/7.2) ignores endpoint
+  // MAC and requires top-level Config.MacAddress.
   delete config.MacAddress;
 
   for (const field of [
@@ -385,20 +475,41 @@ export function replacementConfig(
   preservePortBindings(container, config, host, isContainerNetwork);
   preserveVolumeMounts(container, host);
 
-  const endpoints = specialNetworkMode
-    ? {}
-    : Object.fromEntries(
-        Object.entries(container.NetworkSettings?.Networks ?? {})
-          .filter(([name]) => name !== 'host' && name !== 'none')
-          .map(([name, value]) => [name, networkEndpoint(container, value)]),
+  const nonSpecialNetworks = specialNetworkMode
+    ? []
+    : Object.entries(container.NetworkSettings?.Networks ?? {}).filter(
+        ([name]) => name !== 'host' && name !== 'none',
       );
-  if (legacyMac) {
-    const endpointKeys = Object.keys(endpoints);
-    if (endpointKeys.length === 1 && !endpoints[endpointKeys[0]].MacAddress) {
-      endpoints[endpointKeys[0]] = {
-        ...endpoints[endpointKeys[0]],
-        MacAddress: legacyMac,
-      };
+  const endpoints = Object.fromEntries(
+    nonSpecialNetworks.map(([name, value]) => [
+      name,
+      networkEndpoint(container, value, {
+        includeMac: supportsEndpointMac,
+        includeGwPriority: supportsGwPriority,
+      }),
+    ]),
+  );
+  if (supportsEndpointMac) {
+    if (legacyMac) {
+      const endpointKeys = Object.keys(endpoints);
+      const primaryKey =
+        host.NetworkMode && host.NetworkMode in endpoints
+          ? host.NetworkMode
+          : endpointKeys[0];
+      if (primaryKey && !endpoints[primaryKey].MacAddress) {
+        endpoints[primaryKey] = {
+          ...endpoints[primaryKey],
+          MacAddress: legacyMac,
+        };
+      }
+    }
+  } else if (!specialNetworkMode) {
+    const preservedEndpointMac = nonSpecialNetworks
+      .map(([, value]) => networkEndpoint(container, value).MacAddress?.trim())
+      .find((mac): mac is string => Boolean(mac));
+    const staticMac = legacyMac ?? preservedEndpointMac;
+    if (staticMac) {
+      config.MacAddress = staticMac;
     }
   }
   return {
