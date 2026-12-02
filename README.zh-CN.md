@@ -299,7 +299,7 @@ npm run start:prod
 | `RUSTDESK_RELAY_ADDRESS` | 对外公布的中继地址，例如 `relay.example.com:21117` |
 | `SERVER_MANAGEMENT_TOKEN` | hbbs/hbbr 管理令牌，至少 32 位随机字符 |
 | `SYSTEM_UPDATE_MYSQL_EXCLUSIVE_SCHEMA` | 确认 MySQL schema 专用于本应用 |
-| `SYSTEM_UPDATE_BACKUP_RETENTION` | Docker 自动更新保留的已完成更新备份数量，默认 `3`（设为 `0` 或 `unlimited` 关闭自动清理；活动任务和未完成恢复的备份不会被清理） |
+| `SYSTEM_UPDATE_BACKUP_RETENTION` | Docker 新 `updater` profile 自动更新保留的已完成更新备份数量，默认 `3`（设为 `0` 或 `unlimited` 关闭自动清理；旧版 `1.12.x` 布局未显式配置时继续默认不自动删除；活动任务和未完成恢复的备份永不自动清理） |
 | `SYSTEM_UPDATE_INSTALLATION` | Linux systemd 更新器安装记录路径，由标准安装器生成 |
 | `SYSTEM_UPDATE_SOCKET` | 更新器 Unix socket 路径，由标准部署自动生成 |
 | `SYSTEM_UPDATE_MAINTENANCE_FILE` | 维护栅栏文件路径，由标准部署自动生成 |
@@ -483,7 +483,7 @@ docker compose up -d
 
 支持受控更新的部署：
 
-- Linux Docker 部署（在 `docker-compose.yml` 中通过 `COMPOSE_PROFILES=updater` 按需启用独立 `updater` 容器，兼容群晖 Container Manager、Portainer、FnOS 及 `docker compose -f`；要求官方在线镜像源的 `:latest` 镜像、固定端口映射、非 `--rm` 容器且非 Swarm/Kubernetes 编排；旧版 `1.12.x` 三容器 Compose 部署继续平滑兼容）
+- Linux Docker 部署（要求 Docker Engine API `1.41+`，在 `docker-compose.yml` 中通过 `COMPOSE_PROFILES=updater` 按需启用独立 `updater` 容器，兼容群晖 Container Manager、Portainer、FnOS 及 `docker compose -f`；要求 `rustdesk-console` 与 `updater` 使用同一官方在线镜像源的 `:latest` 镜像、只读共享维护栅栏与 IPC 挂载、固定端口映射、非 `--rm`、无指向受管容器的跨容器引用且非 Swarm/Kubernetes 编排；旧版 `1.12.x` 三容器 Compose 部署继续平滑兼容）
 - 标准 Linux + systemd 安装（`install-linux.sh`）
 
 其他部署（默认两容器无 `updater` profile、禁外网或私有镜像仓库、直接运行可执行文件、源码、Windows/macOS）使用手动更新，并在启动前执行数据库迁移。
@@ -503,7 +503,8 @@ docker compose up -d
 - MySQL 备份需要应用 schema 的读取/恢复权限；密码通过受保护的 option file 传递，不会出现在命令行。
 - 更新不会执行项目级 `down`、不会删除 volume、不会升级 MySQL、不会改动 hbbs/hbbr。
 - 业务 API 容器永远不挂载 `/var/run/docker.sock` 和 `updater-state`，仅可选的 `updater` 容器和临时更新任务容器挂载 Docker socket。需要注意：挂载 `/var/run/docker.sock` 仍等同于宿主机容器管理权限（即使未开 `privileged`），请保护好部署目录、`.env` 和管理员凭据；不允许容器访问 Docker socket 的环境请保持 `updater` 关闭并改用手动更新。
-- Docker 自动更新默认仅保留最近 `3` 次已完成更新的备份（可通过 `SYSTEM_UPDATE_BACKUP_RETENTION` 调整，活动任务和 `recovery_required`/`failed`/`rolled_back` 恢复材料不会被自动清理）。
+- Docker 新 `updater` profile 自动更新默认仅保留最近 `3` 次已完成更新的备份（旧版 `1.12.x` 布局未设置 `SYSTEM_UPDATE_BACKUP_RETENTION` 时保留原有无限留存行为；活动任务和 `recovery_required`/`failed`/`rolled_back` 恢复材料永不自动清理）。
+- 提交时同步本机 `:latest` 标签仅在后续重建复用已同步本机缓存时避免回退；外部主动拉取（如 `docker compose pull` / `--pull always`）、缓存清理、迁移宿主机或 GitOps 声明式重新部署不在本机缓存保证范围内。
 - 如果出现 `recovery_required`，不要删除锁、清理维护标记或替换数据来"绕过"。Linux 使用 `sudo rustdesk-console-recover JOB_UUID`；Docker（`updater` profile）使用对应版本的后端镜像挂载 `/data`、项目的 `updater-state`/`updater-ipc`/`updater-maintenance` 卷（通常带 `<项目名>_` 前缀，可通过 `docker volume ls` 确认）及 `/var/run/docker.sock`，并传入 `-e SYSTEM_UPDATE_STATE_DIR=/var/lib/rustdesk-console-updater/state --system-update-mode=recover --job-id=JOB_UUID`。
 
 完整说明见 [Managed system updates](docs/system-update.md)。

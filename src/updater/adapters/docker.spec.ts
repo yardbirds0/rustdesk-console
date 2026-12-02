@@ -29,6 +29,7 @@ import {
   findDockerSocketMount,
   resolvePeerHttpOrigin,
 } from './docker';
+import { resolveBackupRetentionCount } from './docker-state';
 
 function execSql(file: string, sql: string): Promise<void> {
   return new Promise((resolveExec, rejectExec) => {
@@ -71,6 +72,7 @@ describe('DockerDeployment end-to-end discovery, ACR update, and rollback', () =
   let appPort = 0;
   let failNewHealth = false;
   let daemonArch = 'x86_64';
+  let dropCreateResponseForName: string | null = null;
   const savedEnv = { ...process.env };
 
   const containers = new Map<string, DockerContainer>();
@@ -116,6 +118,7 @@ describe('DockerDeployment end-to-end discovery, ACR update, and rollback', () =
 
     failNewHealth = false;
     daemonArch = 'x86_64';
+    dropCreateResponseForName = null;
     containers.clear();
     images.clear();
     latestTags.clear();
@@ -250,6 +253,8 @@ describe('DockerDeployment end-to-end discovery, ACR update, and rollback', () =
           `DATA_DIR=${dataDir}`,
           'DB_TYPE=sqlite',
           'JWT_SECRET=synology-secret',
+          `SYSTEM_UPDATE_SOCKET=${join(ipcDir, 'control.sock')}`,
+          `SYSTEM_UPDATE_MAINTENANCE_FILE=${join(maintDir, 'maintenance.json')}`,
         ],
         ExposedPorts: { [`${appPort}/tcp`]: {} },
         Labels: {
@@ -413,6 +418,8 @@ describe('DockerDeployment end-to-end discovery, ACR update, and rollback', () =
         (() => {
           res.setHeader('Content-Type', 'application/json');
           const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+          const pathname =
+            url.pathname.replace(/^\/v\d+\.\d+(?=\/|$)/, '') || '/';
           const rawBuf = Buffer.concat(chunks);
           const contentType = req.headers['content-type'] ?? '';
           const bodyRaw = contentType.includes('application/x-tar')
@@ -422,19 +429,30 @@ describe('DockerDeployment end-to-end discovery, ACR update, and rollback', () =
             ? (JSON.parse(bodyRaw) as Record<string, unknown>)
             : {};
 
-          if (req.method === 'GET' && url.pathname === '/info') {
+          if (req.method === 'GET' && pathname === '/version') {
+            res.end(
+              JSON.stringify({
+                ApiVersion: '1.52',
+                MinAPIVersion: '1.44',
+                Os: 'linux',
+                Arch: daemonArch,
+              }),
+            );
+            return;
+          }
+          if (req.method === 'GET' && pathname === '/info') {
             res.end(
               JSON.stringify({ OSType: 'linux', Architecture: daemonArch }),
             );
             return;
           }
-          if (req.method === 'POST' && url.pathname === '/volumes/create') {
+          if (req.method === 'POST' && pathname === '/volumes/create') {
             res.statusCode = 201;
             res.end(JSON.stringify({ Name: body.Name }));
             return;
           }
           const archiveMatch = /^\/containers\/([^/]+)\/archive$/.exec(
-            url.pathname,
+            pathname,
           );
           if (archiveMatch && req.method === 'GET') {
             res.setHeader('Content-Type', 'application/x-tar');
@@ -446,7 +464,7 @@ describe('DockerDeployment end-to-end discovery, ACR update, and rollback', () =
             res.end();
             return;
           }
-          if (req.method === 'GET' && url.pathname === '/containers/json') {
+          if (req.method === 'GET' && pathname === '/containers/json') {
             const list = [...containers.values()].map((c) => ({
               Id: c.Id,
               Names: [c.Name],
@@ -458,9 +476,7 @@ describe('DockerDeployment end-to-end discovery, ACR update, and rollback', () =
             res.end(JSON.stringify(list));
             return;
           }
-          const inspectMatch = /^\/containers\/([^/]+)\/json$/.exec(
-            url.pathname,
-          );
+          const inspectMatch = /^\/containers\/([^/]+)\/json$/.exec(pathname);
           if (req.method === 'GET' && inspectMatch) {
             const found = findByRef(inspectMatch[1]);
             if (!found) {
@@ -471,7 +487,7 @@ describe('DockerDeployment end-to-end discovery, ACR update, and rollback', () =
             res.end(JSON.stringify(found));
             return;
           }
-          const imgTagMatch = /^\/images\/([^/]+)\/tag$/.exec(url.pathname);
+          const imgTagMatch = /^\/images\/([^/]+)\/tag$/.exec(pathname);
           if (req.method === 'POST' && imgTagMatch) {
             const imageId = decodeURIComponent(imgTagMatch[1]);
             const repo = url.searchParams.get('repo') ?? '';
@@ -485,7 +501,7 @@ describe('DockerDeployment end-to-end discovery, ACR update, and rollback', () =
             res.end();
             return;
           }
-          const imgDeleteMatch = /^\/images\/([^/]+)$/.exec(url.pathname);
+          const imgDeleteMatch = /^\/images\/([^/]+)$/.exec(pathname);
           if (req.method === 'DELETE' && imgDeleteMatch) {
             const ref = decodeURIComponent(imgDeleteMatch[1]);
             images.delete(ref);
@@ -496,7 +512,7 @@ describe('DockerDeployment end-to-end discovery, ACR update, and rollback', () =
             res.end(JSON.stringify([{ Untagged: ref }]));
             return;
           }
-          const imgMatch = /^\/images\/([^/]+)\/json$/.exec(url.pathname);
+          const imgMatch = /^\/images\/([^/]+)\/json$/.exec(pathname);
           if (req.method === 'GET' && imgMatch) {
             const imgKey = decodeURIComponent(imgMatch[1]);
             const found =
@@ -510,11 +526,11 @@ describe('DockerDeployment end-to-end discovery, ACR update, and rollback', () =
             res.end(JSON.stringify(found));
             return;
           }
-          if (req.method === 'POST' && url.pathname === '/images/create') {
+          if (req.method === 'POST' && pathname === '/images/create') {
             res.end('{"status":"Pull complete"}\n');
             return;
           }
-          const stopMatch = /^\/containers\/([^/]+)\/stop$/.exec(url.pathname);
+          const stopMatch = /^\/containers\/([^/]+)\/stop$/.exec(pathname);
           if (req.method === 'POST' && stopMatch) {
             const found = findByRef(stopMatch[1]);
             if (found) {
@@ -527,9 +543,7 @@ describe('DockerDeployment end-to-end discovery, ACR update, and rollback', () =
             res.end();
             return;
           }
-          const startMatch = /^\/containers\/([^/]+)\/start$/.exec(
-            url.pathname,
-          );
+          const startMatch = /^\/containers\/([^/]+)\/start$/.exec(pathname);
           if (req.method === 'POST' && startMatch) {
             const found = findByRef(startMatch[1]);
             if (found) found.State.Running = true;
@@ -537,9 +551,7 @@ describe('DockerDeployment end-to-end discovery, ACR update, and rollback', () =
             res.end();
             return;
           }
-          const renameMatch = /^\/containers\/([^/]+)\/rename$/.exec(
-            url.pathname,
-          );
+          const renameMatch = /^\/containers\/([^/]+)\/rename$/.exec(pathname);
           if (req.method === 'POST' && renameMatch) {
             const found = findByRef(renameMatch[1]);
             const nextName = url.searchParams.get('name') ?? '';
@@ -548,7 +560,7 @@ describe('DockerDeployment end-to-end discovery, ACR update, and rollback', () =
             res.end();
             return;
           }
-          const delMatch = /^\/containers\/([^/]+)$/.exec(url.pathname);
+          const delMatch = /^\/containers\/([^/]+)$/.exec(pathname);
           if (req.method === 'DELETE' && delMatch) {
             const found = findByRef(delMatch[1]);
             if (found) containers.delete(found.Id);
@@ -556,7 +568,7 @@ describe('DockerDeployment end-to-end discovery, ACR update, and rollback', () =
             res.end();
             return;
           }
-          if (req.method === 'POST' && url.pathname === '/containers/create') {
+          if (req.method === 'POST' && pathname === '/containers/create') {
             const name = url.searchParams.get('name') ?? randomUUID();
             const createBody = body as unknown as DockerCreate;
             const newId = randomUUID().replace(/-/g, '').repeat(2);
@@ -589,12 +601,17 @@ describe('DockerDeployment end-to-end discovery, ACR update, and rollback', () =
               Mounts: mounts,
               NetworkSettings: { Networks: nets },
             });
+            if (dropCreateResponseForName === name) {
+              dropCreateResponseForName = null;
+              req.socket.destroy();
+              return;
+            }
             res.statusCode = 201;
             res.end(JSON.stringify({ Id: newId }));
             return;
           }
           const netMatch = /^\/networks\/([^/]+)\/(connect|disconnect)$/.exec(
-            url.pathname,
+            pathname,
           );
           if (req.method === 'POST' && netMatch) {
             const netName = decodeURIComponent(netMatch[1]);
@@ -978,6 +995,8 @@ describe('DockerDeployment end-to-end discovery, ACR update, and rollback', () =
     backend.Config.Env = [
       `PORT=${appPort}`,
       `DATA_DIR=${dataDir}`,
+      `SYSTEM_UPDATE_SOCKET=${join(ipcDir, 'control.sock')}`,
+      `SYSTEM_UPDATE_MAINTENANCE_FILE=${join(maintDir, 'maintenance.json')}`,
       'DB_TYPE=mysql',
       'DB_HOST=mysql-host',
       'DB_USERNAME=console',
@@ -1156,7 +1175,12 @@ describe('DockerDeployment end-to-end discovery, ACR update, and rollback', () =
       originalWebProject!;
 
     // Worker container must inherit ExtraHosts / DNS settings from updater for host-MySQL / custom DNS.
-    backend.Config.Env = [`PORT=${appPort}`, `DATA_DIR=${dataDir}`];
+    backend.Config.Env = [
+      `PORT=${appPort}`,
+      `DATA_DIR=${dataDir}`,
+      `SYSTEM_UPDATE_SOCKET=${join(ipcDir, 'control.sock')}`,
+      `SYSTEM_UPDATE_MAINTENANCE_FILE=${join(maintDir, 'maintenance.json')}`,
+    ];
     updater.HostConfig.ExtraHosts = ['host.docker.internal:host-gateway'];
     updater.HostConfig.Dns = ['10.0.0.53'];
     updater.HostConfig.DnsSearch = ['corp.internal'];
@@ -2339,14 +2363,14 @@ describe('DockerDeployment end-to-end discovery, ACR update, and rollback', () =
   test('matches Docker Desktop Windows bind sources (C:\\... vs /run/desktop/mnt/host/c/...) between backend and updater', async () => {
     const backendContainer = containers.get('1'.repeat(64))!;
     const updaterContainer = containers.get('3'.repeat(64))!;
-    backendContainer.Mounts = [
-      {
-        Type: 'bind',
-        Source: 'C:\\Users\\tester\\console\\data',
-        Destination: dataDir,
-        RW: true,
-      },
-    ];
+    backendContainer.Mounts = backendContainer.Mounts.map((m) =>
+      m.Destination === dataDir
+        ? {
+            ...m,
+            Source: 'C:\\Users\\tester\\console\\data',
+          }
+        : m,
+    );
     updaterContainer.Mounts = updaterContainer.Mounts.map((m) =>
       m.Destination === dataDir
         ? {
@@ -2361,5 +2385,267 @@ describe('DockerDeployment end-to-end discovery, ACR update, and rollback', () =
       discovered.discoveryBlockers.some((b) => b.code === 'DATA_DIR_EPHEMERAL'),
     ).toBe(false);
     expect(discovered.discoveryBlockers).toEqual([]);
+  });
+
+  test('enforces backend maintenance fence, IPC read-only sharing, private state/socket isolation, same registry, cross-container refs, and legacy backup retention default', async () => {
+    const backend = findByRef('synology-rustdesk-console-1')!;
+    const web = findByRef('synology-rustdesk-console-web-1')!;
+    const updater = findByRef('synology-updater-1')!;
+    const origBackendEnv = [...(backend.Config.Env ?? [])];
+    const origBackendMounts = structuredClone(backend.Mounts);
+    const origWebMounts = structuredClone(web.Mounts);
+    const origUpdaterImage = updater.Config.Image;
+
+    // 1. P1: Removing backend maintenance env & mount must block in discovery AND preflight.
+    backend.Config.Env = origBackendEnv.filter(
+      (e) => !e.startsWith('SYSTEM_UPDATE_MAINTENANCE_FILE='),
+    );
+    backend.Mounts = origBackendMounts.filter(
+      (m) => m.Name !== 'synology_updater-maintenance',
+    );
+    const missingMaintDisc = await discoverDockerInstallation();
+    expect(missingMaintDisc.discoveryBlockers.map((b) => b.code)).toContain(
+      'DEPLOYMENT_MAINTENANCE_FENCE_UNSHARED',
+    );
+    const missingMaintPre = await new DockerDeployment(
+      missingMaintDisc.installation,
+    ).preflight();
+    expect(missingMaintPre.map((b) => b.code)).toContain(
+      'DEPLOYMENT_MAINTENANCE_FENCE_UNSHARED',
+    );
+
+    // Writable maintenance mount on backend must also be blocked.
+    backend.Config.Env = [...origBackendEnv];
+    backend.Mounts = origBackendMounts.map((m) =>
+      m.Name === 'synology_updater-maintenance' ? { ...m, RW: true } : m,
+    );
+    const rwMaintDisc = await discoverDockerInstallation();
+    expect(rwMaintDisc.discoveryBlockers.map((b) => b.code)).toContain(
+      'DEPLOYMENT_MAINTENANCE_MOUNT_UNSAFE',
+    );
+
+    // Mismatched IPC mount on backend must be blocked.
+    backend.Mounts = origBackendMounts.map((m) =>
+      m.Name === 'synology_updater-ipc'
+        ? { ...m, Name: 'other_updater-ipc' }
+        : m,
+    );
+    const badIpcDisc = await discoverDockerInstallation();
+    expect(badIpcDisc.discoveryBlockers.map((b) => b.code)).toContain(
+      'DEPLOYMENT_IPC_UNSHARED',
+    );
+    backend.Mounts = structuredClone(origBackendMounts);
+
+    // 2. P2: Mounting updater-state volume (even under DATA_DIR or on web) or Docker socket on business containers must be blocked.
+    backend.Mounts.push({
+      Type: 'volume',
+      Name: 'synology_updater-state',
+      Source: '/var/lib/docker/volumes/synology_updater-state/_data',
+      Destination: join(dataDir, 'leaked-state'),
+      RW: true,
+    });
+    const leakedStateDisc = await discoverDockerInstallation();
+    expect(leakedStateDisc.discoveryBlockers.map((b) => b.code)).toContain(
+      'STATE_NOT_ISOLATED',
+    );
+    backend.Mounts = structuredClone(origBackendMounts);
+
+    web.Mounts.push({
+      Type: 'bind',
+      Source: '/var/packages/ContainerManager/var/run/docker.sock',
+      Destination: '/var/run/docker.sock',
+      RW: false,
+    });
+    const leakedSockDisc = await discoverDockerInstallation();
+    expect(leakedSockDisc.discoveryBlockers.map((b) => b.code)).toContain(
+      'BUSINESS_DOCKER_SOCKET_MOUNTED',
+    );
+    web.Mounts = structuredClone(origWebMounts);
+
+    // 3. P2: Mixed official registries (backend ACR vs updater GHCR) must block in discovery AND preflight.
+    updater.Config.Image = 'ghcr.io/databk/rustdesk-console:latest';
+    const mixedRegDisc = await discoverDockerInstallation();
+    expect(mixedRegDisc.discoveryBlockers.map((b) => b.code)).toContain(
+      'DEPLOYMENT_REGISTRY_MISMATCH',
+    );
+    const mixedRegPre = await new DockerDeployment(
+      mixedRegDisc.installation,
+    ).preflight();
+    expect(mixedRegPre.map((b) => b.code)).toContain(
+      'DEPLOYMENT_REGISTRY_MISMATCH',
+    );
+    updater.Config.Image = origUpdaterImage;
+
+    // 4. Cross-container references (network_mode/ipc/pid/volumes_from) pointing to a replaced managed container must block.
+    const sidecarId = 'c'.repeat(64);
+    containers.set(sidecarId, {
+      Id: sidecarId,
+      Name: '/sidecar-tunnel',
+      Image: 'sha256:sidecar',
+      State: { Running: true },
+      Config: { Image: 'alpine:latest' },
+      HostConfig: { NetworkMode: 'container:synology-rustdesk-console-1' },
+      Mounts: [],
+      NetworkSettings: { Networks: {} },
+    });
+    const refDisc = await discoverDockerInstallation();
+    expect(refDisc.discoveryBlockers.map((b) => b.code)).toContain(
+      'DEPLOYMENT_CONTAINER_REF_UNSUPPORTED',
+    );
+    const refPre = await new DockerDeployment(refDisc.installation).preflight();
+    expect(refPre.map((b) => b.code)).toContain(
+      'DEPLOYMENT_CONTAINER_REF_UNSUPPORTED',
+    );
+    containers.delete(sidecarId);
+
+    // 5. Legacy 1.12 backup retention default must stay unlimited (0) unless explicitly configured.
+    expect(resolveBackupRetentionCount(undefined)).toBe(3);
+    expect(resolveBackupRetentionCount(undefined, 0)).toBe(0);
+    expect(resolveBackupRetentionCount('2', 0)).toBe(2);
+  });
+
+  test('recovers cleanly when Docker container create succeeds but response is lost (backend and updater), while refusing unrelated live containers', async () => {
+    const discovered = await discoverDockerInstallation();
+    expect(discovered.discoveryBlockers).toEqual([]);
+    const store = new UpdateStore(discovered.installation.stateDir);
+    await store.initialize();
+    const deployment = new DockerDeployment(
+      discovered.installation,
+      discovered.discoveryBlockers,
+      undefined,
+      undefined,
+      (component) =>
+        Promise.resolve(
+          component === 'backend' ? acrPlatformShaBackend : acrPlatformShaWeb,
+        ),
+      helperVerifierSpy,
+    );
+    const planner = new Planner(
+      discovered.installation,
+      deployment,
+      createBackupAdapter(discovered.installation.database),
+      mockCatalog(),
+      store,
+    );
+    const control = new UpdateControl(planner);
+
+    // 1. Fault-inject dropped response after Docker creates replacement `backend` container.
+    const plan1 = await planner.create();
+    const job1 = await control.accept(
+      {
+        planId: plan1.planId,
+        idempotencyKey: randomUUID(),
+        acknowledgeDowntime: true,
+      },
+      'admin-1',
+    );
+    dropCreateResponseForName = 'synology-rustdesk-console-1';
+    const worker1 = findByRef(`rustdesk-console-update-${job1.jobId}`)!;
+    process.env.DOCKER_CONTAINER_ID = worker1.Id;
+    await new UpdateWorker(planner).run(job1.jobId);
+
+    const record1 = await store.job(job1.jobId);
+    expect(record1.view.status).toBe('rolled_back');
+    expect(record1.view.resultCode).toBe('RESTORED');
+    expect(findByRef('synology-rustdesk-console-1')?.Id).toBe('1'.repeat(64));
+    expect(findByRef('synology-rustdesk-console-1')?.State.Running).toBe(true);
+    expect(findByRef('synology-rustdesk-console-web-1')?.Id).toBe(
+      '2'.repeat(64),
+    );
+    expect(findByRef('synology-rustdesk-console-web-1')?.State.Running).toBe(
+      true,
+    );
+    worker1.State.Running = false;
+    await cleanupFinishedDockerWorkers(
+      new DockerEngine(process.env.DOCKER_SOCKET!),
+      store,
+      discovered.installation.installationId,
+    );
+
+    // 2. Hard-crash simulation for `updater`: create-intent persisted, container created with
+    //    ownership labels, `docker-created` NOT written, job stuck in `running` -> recover succeeds!
+    process.env.DOCKER_CONTAINER_ID = '3'.repeat(64);
+    const plan2 = await planner.create();
+    const job2 = await control.accept(
+      {
+        planId: plan2.planId,
+        idempotencyKey: randomUUID(),
+        acknowledgeDowntime: true,
+      },
+      'admin-1',
+    );
+    dropCreateResponseForName = 'synology-updater-1';
+    const worker2 = findByRef(`rustdesk-console-update-${job2.jobId}`)!;
+    process.env.DOCKER_CONTAINER_ID = worker2.Id;
+    // Also spy on `claimUncertainCreatedContainer`? Better: verify by deleting `docker-created`'s updater key
+    // right after `create` drops so `recover` MUST prove ownership solely from `docker-create-intent` + labels!
+    const createdPath2 = join(
+      discovered.installation.stateDir,
+      `docker-created-${plan2.planId.slice(0, 12)}.json`,
+    );
+    const origUpdateHelper = deployment.updateHelper.bind(deployment);
+    jest.spyOn(deployment, 'updateHelper').mockImplementationOnce(async (p) => {
+      try {
+        await origUpdateHelper(p);
+      } catch (err) {
+        // Simulate process crash before catch could persist `createdIds.updater`.
+        const currentCreated = JSON.parse(
+          await fs.readFile(createdPath2, 'utf8'),
+        ) as Record<string, string>;
+        delete currentCreated.updater;
+        await fs.writeFile(createdPath2, JSON.stringify(currentCreated));
+        throw err;
+      }
+    });
+    await new UpdateWorker(planner).run(job2.jobId);
+    const record2 = await store.job(job2.jobId);
+    expect(record2.view.status).toBe('rolled_back');
+    expect(record2.view.resultCode).toBe('RESTORED');
+    expect(findByRef('synology-updater-1')?.Id).toBe('3'.repeat(64));
+    expect(findByRef('synology-updater-1')?.State.Running).toBe(true);
+    worker2.State.Running = false;
+    await cleanupFinishedDockerWorkers(
+      new DockerEngine(process.env.DOCKER_SOCKET!),
+      store,
+      discovered.installation.installationId,
+    );
+
+    // 3. Negative ownership guard: an unrelated container occupying `liveName` without matching
+    //    ownership labels must NEVER be deleted during recovery!
+    process.env.DOCKER_CONTAINER_ID = '3'.repeat(64);
+    const plan3 = await planner.create();
+    const job3 = await control.accept(
+      {
+        planId: plan3.planId,
+        idempotencyKey: randomUUID(),
+        acknowledgeDowntime: true,
+      },
+      'admin-1',
+    );
+    const alienId = 'e'.repeat(64);
+    const origSwitch3 = deployment.switchApplications.bind(deployment);
+    jest
+      .spyOn(deployment, 'switchApplications')
+      .mockImplementationOnce(async (p) => {
+        await origSwitch3(p);
+        const createdBackend = findByRef('synology-rustdesk-console-1')!;
+        containers.delete(createdBackend.Id);
+        // Replace with an unrelated container lacking this plan's ownership labels.
+        containers.set(alienId, {
+          ...structuredClone(createdBackend),
+          Id: alienId,
+          Config: {
+            ...structuredClone(createdBackend.Config),
+            Labels: { 'com.example.owner': 'manual-operator' },
+          },
+        });
+        throw new Error('simulated switch error with alien live container');
+      });
+    const worker3 = findByRef(`rustdesk-console-update-${job3.jobId}`)!;
+    process.env.DOCKER_CONTAINER_ID = worker3.Id;
+    await new UpdateWorker(planner).run(job3.jobId);
+    const record3 = await store.job(job3.jobId);
+    expect(record3.view.status).toBe('recovery_required');
+    expect(findByRef('synology-rustdesk-console-1')?.Id).toBe(alienId);
   });
 });

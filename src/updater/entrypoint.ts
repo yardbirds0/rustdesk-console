@@ -241,6 +241,9 @@ async function runDockerDaemon(): Promise<void> {
       '/var/run/docker.sock',
   );
   const cleanedDockerJobs = new Set<string>();
+  const defaultRetentionCount = initial.installation.docker?.legacyComposeRoot
+    ? 0
+    : undefined;
   await serveControlLoop({
     control,
     socketPath,
@@ -251,6 +254,7 @@ async function runDockerDaemon(): Promise<void> {
         store,
         activeInstallationId,
         cleanedDockerJobs,
+        { defaultRetentionCount },
       ),
   });
 }
@@ -365,6 +369,12 @@ export async function updaterMain(mode: string): Promise<void> {
           engine,
           store,
           installation.installationId,
+          undefined,
+          {
+            defaultRetentionCount: installation.docker.legacyComposeRoot
+              ? 0
+              : undefined,
+          },
         ).catch(() => undefined);
       }
     } finally {

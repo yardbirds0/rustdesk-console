@@ -32,11 +32,17 @@ import {
   syntheticComponent,
 } from './docker-state';
 import {
+  resolveContainerPathStorage,
+  resolveDataDirInControl,
+  storageLocationsOverlap,
+  validateBusinessStorageAndFences,
+  validateCrossContainerReferences,
+} from './docker-mounts';
+import {
   detectSelfContainerId,
   detectUnsupportedOrchestrator,
   findPairedBackendContainer,
   findPairedWebContainer,
-  resolveDataDirInControl,
   resolvePeerHttpOrigin,
   tracksContainerLatestTag,
   validateDeploymentDefinitionSync,
@@ -66,6 +72,7 @@ interface ResolvedDockerPaths {
   dataDir: string;
   stateDir: string;
   ipcDir: string;
+  socketFile: string;
   maintenanceFile: string;
   stateIsolated: boolean;
 }
@@ -98,8 +105,13 @@ function resolveDockerPaths(params: {
     readVar('SYSTEM_UPDATE_ROOT') ?? '/var/lib/rustdesk-console-updater',
   );
   const installFile = readVar('SYSTEM_UPDATE_INSTALLATION');
-  const socketFile =
-    readVar('SYSTEM_UPDATE_SOCKET') ??
+  const rawEnvSocket = readVar('SYSTEM_UPDATE_SOCKET');
+  const usableUnixSocket =
+    rawEnvSocket && !rawEnvSocket.startsWith('\\\\.\\pipe\\')
+      ? rawEnvSocket
+      : undefined;
+  const rawSocketFile =
+    usableUnixSocket ??
     (composeRoot
       ? join(composeRoot, 'updater-ipc', 'control.sock')
       : '/run/rustdesk-console-updater/control.sock');
@@ -115,8 +127,9 @@ function resolveDockerPaths(params: {
   const ipcDir = resolve(
     options?.ipcDir ??
       readVar('SYSTEM_UPDATE_IPC_DIR') ??
-      dirname(resolve(socketFile)),
+      dirname(resolve(rawSocketFile)),
   );
+  const socketFile = resolve(usableUnixSocket ?? join(ipcDir, 'control.sock'));
   const maintenanceFile = resolve(
     options?.maintenanceFile ??
       readVar('SYSTEM_UPDATE_MAINTENANCE_FILE') ??
@@ -129,6 +142,7 @@ function resolveDockerPaths(params: {
     dataDir,
     stateDir,
     ipcDir,
+    socketFile,
     maintenanceFile,
     stateIsolated:
       !pathsOverlap(stateDir, dataDir) &&
@@ -180,12 +194,34 @@ async function resolveUpdaterPathsAndBackend(params: {
     }
   }
 
+  const controlDataStorage = resolveContainerPathStorage(control, dataDir);
+  const controlStateStorage = resolveContainerPathStorage(
+    control,
+    basePaths.stateDir,
+  );
+  const controlMaintStorage = resolveContainerPathStorage(
+    control,
+    basePaths.maintenanceFile,
+  );
+  const storageIsolated =
+    !(
+      controlDataStorage &&
+      controlStateStorage &&
+      storageLocationsOverlap(controlDataStorage, controlStateStorage)
+    ) &&
+    !(
+      controlDataStorage &&
+      controlMaintStorage &&
+      storageLocationsOverlap(controlDataStorage, controlMaintStorage)
+    );
+
   return {
     backend,
     paths: {
       ...basePaths,
       dataDir,
       stateIsolated:
+        storageIsolated &&
         !pathsOverlap(basePaths.stateDir, dataDir) &&
         !pathsOverlap(basePaths.maintenanceFile, dataDir),
     },
@@ -260,6 +296,26 @@ function validateContainerContracts(params: {
       discoveryBlockers.push({
         code: 'UNTRUSTED_SOURCE',
         message: `The ${label} container does not use an official Docker Hub, GHCR, or ACR image.`,
+      });
+    }
+  }
+  if (backend) {
+    const backendSource = parseOfficialImage(
+      backend.Config.Image ?? '',
+      'backend',
+    );
+    const updaterSource = parseOfficialImage(
+      control.Config.Image ?? '',
+      'backend',
+    );
+    if (
+      backendSource &&
+      updaterSource &&
+      backendSource.repository !== updaterSource.repository
+    ) {
+      discoveryBlockers.push({
+        code: 'DEPLOYMENT_REGISTRY_MISMATCH',
+        message: `The updater and rustdesk-console containers use different official image repositories (${updaterSource.repository} vs ${backendSource.repository}). Align both containers to the same official registry before updating.`,
       });
     }
   }
@@ -698,7 +754,33 @@ export async function discoverDockerInstallation(
     isLegacyComposeRoot: Boolean(composeRoot),
     discoveryBlockers,
   });
-  const canPersistState = paths.stateIsolated && stateWritableMount;
+
+  let web: DockerContainer | null = null;
+  if (backend) {
+    try {
+      web = await findPairedWebContainer(
+        engine,
+        backend,
+        process.env.SYSTEM_UPDATE_WEB_CONTAINER ??
+          selfEnv.SYSTEM_UPDATE_WEB_CONTAINER,
+      );
+    } catch (error) {
+      discoveryBlockers.push(safeError(error).blocker());
+    }
+  }
+
+  validateBusinessStorageAndFences({
+    control,
+    backend,
+    web,
+    paths,
+    discoveryBlockers,
+  });
+
+  const canPersistState =
+    paths.stateIsolated &&
+    stateWritableMount &&
+    !discoveryBlockers.some((b) => b.code === 'STATE_NOT_ISOLATED');
   let installationId: string;
   try {
     installationId = canPersistState
@@ -713,20 +795,6 @@ export async function discoverDockerInstallation(
       paths.stateDir,
       paths.stateIsolated,
     );
-  }
-
-  let web: DockerContainer | null = null;
-  if (backend) {
-    try {
-      web = await findPairedWebContainer(
-        engine,
-        backend,
-        process.env.SYSTEM_UPDATE_WEB_CONTAINER ??
-          selfEnv.SYSTEM_UPDATE_WEB_CONTAINER,
-      );
-    } catch (error) {
-      discoveryBlockers.push(safeError(error).blocker());
-    }
   }
 
   validateContainerContracts({
@@ -786,6 +854,13 @@ export async function discoverDockerInstallation(
   await validateDeploymentDefinitionSync({
     engine,
     installation,
+    control,
+    backend,
+    web,
+    discoveryBlockers,
+  });
+  await validateCrossContainerReferences({
+    engine,
     control,
     backend,
     web,
