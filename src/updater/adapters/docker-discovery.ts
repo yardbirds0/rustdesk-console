@@ -43,6 +43,7 @@ import {
   detectSelfContainerId,
   detectUnsupportedOrchestrator,
   findPairedBackendContainer,
+  isContainerRunning,
   findPairedWebContainer,
   resolvePeerHttpOrigin,
   tracksContainerLatestTag,
@@ -332,13 +333,13 @@ function validateContainerContracts(params: {
       });
     }
   }
-  if (backend && !backend.State.Running) {
+  if (backend && !isContainerRunning(backend)) {
     discoveryBlockers.push({
       code: 'DEPLOYMENT_CONTAINER_STOPPED',
       message: 'Start the rustdesk-console container before updating.',
     });
   }
-  if (web && !web.State.Running) {
+  if (web && !isContainerRunning(web)) {
     discoveryBlockers.push({
       code: 'DEPLOYMENT_WEB_STOPPED',
       message: 'Start the rustdesk-console-web container before updating.',

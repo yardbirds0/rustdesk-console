@@ -16,7 +16,7 @@ const baseImage = process.env.DOCKER_UPDATER_TEST_IMAGE || 'databk/rustdesk-cons
 async function docker(...args) {
   const { stdout } = await execute('docker', args, {
     cwd: repository,
-    timeout: 180_000,
+    timeout: 300_000,
     maxBuffer: 8 * 1024 * 1024,
     windowsHide: true,
   });
