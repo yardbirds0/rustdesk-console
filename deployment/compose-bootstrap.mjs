@@ -652,6 +652,54 @@ function defaultLaunchDaemon(env, mainPath) {
   };
 }
 
+async function superviseLegacyWorker(activeRecord, supervision, context, log) {
+  const workerName = legacyWorkerContainerName(activeRecord);
+  if (workerName) {
+    const probe = await supervision.inspectWorker(workerName);
+    if (probe.status === 'found' && probe.container) {
+      if (probe.container.State?.Running) {
+        supervision.legacyWorkerStalled = false;
+      } else {
+        const labels = probe.container.Config?.Labels ?? {};
+        const ownsWorker =
+          labels['io.rustdesk-console.update-job'] ===
+            activeRecord.view.jobId &&
+          (!activeRecord.originalInstallation?.installationId ||
+            labels['io.rustdesk-console.installation'] ===
+              activeRecord.originalInstallation.installationId);
+        if (
+          ownsWorker &&
+          supervision.restartAttempts < supervision.maxLegacyWorkerRestarts
+        ) {
+          supervision.restartAttempts += 1;
+          const started = await supervision.startWorker(probe.container.Id);
+          if (started) {
+            log(
+              `Restarted stopped legacy 1.12 worker ${workerName} (attempt ${supervision.restartAttempts}/${supervision.maxLegacyWorkerRestarts}).`,
+            );
+          } else if (
+            supervision.restartAttempts >= supervision.maxLegacyWorkerRestarts
+          ) {
+            supervision.legacyWorkerStalled = true;
+          }
+        } else {
+          supervision.legacyWorkerStalled = true;
+        }
+      }
+    } else if (
+      probe.status === 'missing' &&
+      Date.now() - supervision.standbyStartedAt >=
+        supervision.legacyWorkerGraceMs
+    ) {
+      supervision.legacyWorkerStalled = true;
+    }
+  }
+  if (supervision.legacyWorkerStalled && !supervision.stalledLogged) {
+    supervision.stalledLogged = true;
+    log(buildLegacyRecoveryBlocker(activeRecord, context, true).message);
+  }
+}
+
 /**
  * Handover launcher for legacy 3-container Compose `updater` containers:
  * - While a legacy `.compose` update job is still active (including
@@ -699,18 +747,20 @@ export async function runComposeBootstrap(options = {}) {
   try {
     const dockerSocket =
       options.dockerSocket ?? process.env.DOCKER_SOCKET ?? '/var/run/docker.sock';
-    const inspectWorker =
-      options.inspectWorker ??
-      ((name) => defaultInspectLegacyWorker(dockerSocket, name));
-    const startWorker =
-      options.startWorker ??
-      ((id) => defaultStartLegacyWorker(dockerSocket, id));
-    const maxLegacyWorkerRestarts = options.maxLegacyWorkerRestarts ?? 3;
-    const legacyWorkerGraceMs = options.legacyWorkerGraceMs ?? 15_000;
-    const standbyStartedAt = Date.now();
-    let restartAttempts = 0;
-    let legacyWorkerStalled = false;
-    let stalledLogged = false;
+    const supervision = {
+      inspectWorker:
+        options.inspectWorker ??
+        ((name) => defaultInspectLegacyWorker(dockerSocket, name)),
+      startWorker:
+        options.startWorker ??
+        ((id) => defaultStartLegacyWorker(dockerSocket, id)),
+      maxLegacyWorkerRestarts: options.maxLegacyWorkerRestarts ?? 3,
+      legacyWorkerGraceMs: options.legacyWorkerGraceMs ?? 15_000,
+      standbyStartedAt: Date.now(),
+      restartAttempts: 0,
+      legacyWorkerStalled: false,
+      stalledLogged: false,
+    };
 
     let latestState = await inspectLegacyJobs(context.stateDir);
     const shouldStayInStandby = (state) =>
@@ -737,7 +787,7 @@ export async function runComposeBootstrap(options = {}) {
           if (current?.view?.status === 'recovery_required') {
             return buildLegacyRecoveryBlocker(current, ctx, false);
           }
-          if (legacyWorkerStalled && current) {
+          if (supervision.legacyWorkerStalled && current) {
             return buildLegacyRecoveryBlocker(current, ctx, true);
           }
           return HANDOVER_BLOCKER;
@@ -761,48 +811,7 @@ export async function runComposeBootstrap(options = {}) {
           isPendingLegacyComposeJob(activeRecord) &&
           activeRecord.view.status !== 'recovery_required'
         ) {
-          const workerName = legacyWorkerContainerName(activeRecord);
-          if (workerName) {
-            const probe = await inspectWorker(workerName);
-            if (probe.status === 'found' && probe.container) {
-              if (probe.container.State?.Running) {
-                legacyWorkerStalled = false;
-              } else {
-                const labels = probe.container.Config?.Labels ?? {};
-                const ownsWorker =
-                  labels['io.rustdesk-console.update-job'] ===
-                    activeRecord.view.jobId &&
-                  (!activeRecord.originalInstallation?.installationId ||
-                    labels['io.rustdesk-console.installation'] ===
-                      activeRecord.originalInstallation.installationId);
-                if (
-                  ownsWorker &&
-                  restartAttempts < maxLegacyWorkerRestarts
-                ) {
-                  restartAttempts += 1;
-                  const started = await startWorker(probe.container.Id);
-                  if (started) {
-                    log(
-                      `Restarted stopped legacy 1.12 worker ${workerName} (attempt ${restartAttempts}/${maxLegacyWorkerRestarts}).`,
-                    );
-                  } else if (restartAttempts >= maxLegacyWorkerRestarts) {
-                    legacyWorkerStalled = true;
-                  }
-                } else {
-                  legacyWorkerStalled = true;
-                }
-              }
-            } else if (
-              probe.status === 'missing' &&
-              Date.now() - standbyStartedAt >= legacyWorkerGraceMs
-            ) {
-              legacyWorkerStalled = true;
-            }
-          }
-          if (legacyWorkerStalled && !stalledLogged) {
-            stalledLogged = true;
-            log(buildLegacyRecoveryBlocker(activeRecord, context, true).message);
-          }
+          await superviseLegacyWorker(activeRecord, supervision, context, log);
         }
         await new Promise((resolveWait) => {
           const timer = setTimeout(() => {

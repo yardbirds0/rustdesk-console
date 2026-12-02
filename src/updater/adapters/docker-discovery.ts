@@ -13,15 +13,9 @@ import { validateInstallation } from '../installation';
 import { readJson } from '../io';
 import { STABLE_VERSION } from '../manifest';
 import { HealthReader, readHealth } from './common';
+import { DockerContainer, DockerEngine } from './docker-engine';
+import { detectLegacyOverrideFile } from './docker-override';
 import {
-  DockerContainer,
-  DockerEngine,
-  hasDynamicPublishedPorts,
-  parseOfficialImage,
-  validateContainerApiCompatibility,
-} from './docker-engine';
-import {
-  detectLegacyOverrideFile,
   ensureInstallationId,
   findCoveringMount,
   findDockerSocketMount,
@@ -41,13 +35,12 @@ import {
 } from './docker-mounts';
 import {
   detectSelfContainerId,
-  detectUnsupportedOrchestrator,
   findPairedBackendContainer,
-  isContainerRunning,
   findPairedWebContainer,
   resolvePeerHttpOrigin,
   tracksContainerLatestTag,
   validateDeploymentDefinitionSync,
+  validateManagedContainerContracts,
 } from './docker-topology';
 
 export interface DiscoveredDockerContext {
@@ -260,91 +253,6 @@ function validateControlMounts(params: {
     });
   }
   return stateWritableMount;
-}
-
-function validateContainerContracts(params: {
-  control: DockerContainer;
-  backend: DockerContainer | null;
-  web: DockerContainer | null;
-  apiVersion: string;
-  discoveryBlockers: Blocker[];
-}): void {
-  const { control, backend, web, apiVersion, discoveryBlockers } = params;
-  const managed: readonly [DockerContainer | null, Component, string][] = [
-    [control, 'backend', 'updater'],
-    [backend, 'backend', 'backend'],
-    [web, 'web', 'web'],
-  ];
-  for (const [container, role, label] of managed) {
-    if (!container) continue;
-    const apiIncompat = validateContainerApiCompatibility(
-      container,
-      apiVersion,
-    );
-    if (apiIncompat) {
-      discoveryBlockers.push({
-        code: 'DOCKER_API_FEATURE_UNSUPPORTED',
-        message: `The ${label} container configuration is incompatible with the host Docker daemon: ${apiIncompat}`,
-      });
-    }
-    const orchestrator = detectUnsupportedOrchestrator(container);
-    if (orchestrator) {
-      discoveryBlockers.push({
-        code: 'DEPLOYMENT_ORCHESTRATOR_UNSUPPORTED',
-        message: `Automatic updates are not supported for ${orchestrator}-managed containers; update through your orchestrator instead.`,
-      });
-    }
-    if (container.HostConfig?.AutoRemove === true) {
-      discoveryBlockers.push({
-        code: 'DEPLOYMENT_AUTOREMOVE_UNSUPPORTED',
-        message: `The ${label} container has AutoRemove (--rm) enabled and cannot be stopped or rolled back safely. Recreate it without --rm before updating.`,
-      });
-    }
-    if (hasDynamicPublishedPorts(container)) {
-      discoveryBlockers.push({
-        code: 'DEPLOYMENT_DYNAMIC_PORTS_UNSUPPORTED',
-        message: `The ${label} container uses dynamically allocated host ports. Switch to fixed host port bindings before using automatic updates.`,
-      });
-    }
-    if (!parseOfficialImage(container.Config.Image ?? '', role)) {
-      discoveryBlockers.push({
-        code: 'UNTRUSTED_SOURCE',
-        message: `The ${label} container does not use an official Docker Hub, GHCR, or ACR image.`,
-      });
-    }
-  }
-  if (backend) {
-    const backendSource = parseOfficialImage(
-      backend.Config.Image ?? '',
-      'backend',
-    );
-    const updaterSource = parseOfficialImage(
-      control.Config.Image ?? '',
-      'backend',
-    );
-    if (
-      backendSource &&
-      updaterSource &&
-      backendSource.repository !== updaterSource.repository
-    ) {
-      discoveryBlockers.push({
-        code: 'DEPLOYMENT_REGISTRY_MISMATCH',
-        message: `The updater and rustdesk-console containers use different official image repositories (${updaterSource.repository} vs ${backendSource.repository}). Align both containers to the same official registry before updating.`,
-      });
-    }
-  }
-  if (backend && !isContainerRunning(backend)) {
-    discoveryBlockers.push({
-      code: 'DEPLOYMENT_CONTAINER_STOPPED',
-      message: 'Start the rustdesk-console container before updating.',
-    });
-  }
-  if (web && !isContainerRunning(web)) {
-    discoveryBlockers.push({
-      code: 'DEPLOYMENT_WEB_STOPPED',
-      message: 'Start the rustdesk-console-web container before updating.',
-    });
-  }
 }
 
 async function probeDiscoveredVersions(params: {
@@ -678,124 +586,31 @@ function resolveDaemonPlatform(
   return { os: 'linux', arch, libc: 'musl' };
 }
 
-/**
- * Inspect live Docker containers from the dedicated `updater` container via
- * `/var/run/docker.sock`. Supports both the zero-config `updater` Compose
- * profile (named volumes, no CONSOLE_INSTALL_DIR/override) and legacy 1.12
- * Compose layouts that set `SYSTEM_UPDATE_COMPOSE_ROOT`.
- */
-export async function discoverDockerInstallation(
-  options?: DiscoverDockerOptions,
-): Promise<DiscoveredDockerContext> {
-  const initialComposeRoot =
-    options?.composeRoot ?? process.env.SYSTEM_UPDATE_COMPOSE_ROOT;
-  let paths = resolveDockerPaths({
-    options,
-    composeRoot: initialComposeRoot ? resolve(initialComposeRoot) : undefined,
-  });
-  const engine = new DockerEngine(paths.socketPath);
-  const discoveryBlockers: Blocker[] = [];
-  const fallbackPlatform: Platform = {
-    os: 'linux',
-    arch: process.arch === 'arm64' ? 'arm64' : 'x64',
-    libc: 'musl',
-  };
-
-  let daemonInfo: { OSType: string; Architecture?: string };
-  let self: DockerContainer;
-  let apiVersion: string;
-  try {
-    apiVersion = await engine.apiVersion();
-    daemonInfo = await engine.info();
-    self = await engine.inspect(
-      options?.selfContainerId ?? detectSelfContainerId(),
-    );
-  } catch (error) {
-    const id = await resolveFallbackInstallationId(
-      paths.stateDir,
-      paths.stateIsolated,
-    );
-    return buildFallbackContext(error, id, fallbackPlatform, paths);
-  }
-
-  const platform = resolveDaemonPlatform(
-    daemonInfo,
-    fallbackPlatform.arch,
-    discoveryBlockers,
-  );
-
-  const selfEnv = parseEnvList(self.Config.Env);
-  const isDedicatedUpdater = Boolean(
-    process.env.SYSTEM_UPDATE_ROLE === 'updater' ||
-    selfEnv.SYSTEM_UPDATE_ROLE === 'updater' ||
-    self.Config.Labels?.['com.docker.compose.service'] === 'updater',
-  );
-  if (!isDedicatedUpdater) {
-    const id = await resolveFallbackInstallationId(
-      paths.stateDir,
-      paths.stateIsolated,
-    );
-    return buildFallbackContext(
-      new UpdateError(
-        'DOCKER_LAYOUT_UNSUPPORTED',
-        'Automatic Docker updates require the dedicated updater container (enable COMPOSE_PROFILES=updater).',
-      ),
-      id,
-      platform,
-      paths,
-    );
-  }
-
-  const composeRootRaw =
-    options?.composeRoot ??
-    process.env.SYSTEM_UPDATE_COMPOSE_ROOT ??
-    selfEnv.SYSTEM_UPDATE_COMPOSE_ROOT;
-  const composeRoot = composeRootRaw ? resolve(composeRootRaw) : undefined;
-  const control = self;
-
-  const resolved = await resolveUpdaterPathsAndBackend({
+async function finalizeDiscoveredInstallation(params: {
+  engine: DockerEngine;
+  control: DockerContainer;
+  backend: DockerContainer | null;
+  web: DockerContainer | null;
+  platform: Platform;
+  paths: ResolvedDockerPaths;
+  composeRoot?: string;
+  stateWritableMount: boolean;
+  healthReader: HealthReader;
+  discoveryBlockers: Blocker[];
+}): Promise<Installation> {
+  const {
     engine,
-    control,
-    selfEnv,
-    composeRoot,
-    options,
-    discoveryBlockers,
-  });
-  paths = resolved.paths;
-  const backend = resolved.backend;
-
-  const stateWritableMount = validateControlMounts({
-    control,
-    paths,
-    isLegacyComposeRoot: Boolean(composeRoot),
-    discoveryBlockers,
-  });
-
-  let web: DockerContainer | null = null;
-  if (backend) {
-    try {
-      web = await findPairedWebContainer(
-        engine,
-        backend,
-        process.env.SYSTEM_UPDATE_WEB_CONTAINER ??
-          selfEnv.SYSTEM_UPDATE_WEB_CONTAINER,
-      );
-    } catch (error) {
-      discoveryBlockers.push(safeError(error).blocker());
-    }
-  }
-
-  validateBusinessStorageAndFences({
     control,
     backend,
     web,
+    platform,
     paths,
+    composeRoot,
     discoveryBlockers,
-  });
-
+  } = params;
   const canPersistState =
     paths.stateIsolated &&
-    stateWritableMount &&
+    params.stateWritableMount &&
     !discoveryBlockers.some((b) => b.code === 'STATE_NOT_ISOLATED');
   let installationId: string;
   try {
@@ -813,19 +628,11 @@ export async function discoverDockerInstallation(
     );
   }
 
-  validateContainerContracts({
-    control,
-    backend,
-    web,
-    apiVersion,
-    discoveryBlockers,
-  });
-
   const health = await probeDiscoveredVersions({
     control,
     backend,
     web,
-    healthReader: options?.healthReader ?? readHealth,
+    healthReader: params.healthReader,
     discoveryBlockers,
   });
 
@@ -891,5 +698,138 @@ export async function discoverDockerInstallation(
       discoveryBlockers.push(blocker);
     }
   }
+  return installation;
+}
+
+/**
+ * Inspect live Docker containers from the dedicated `updater` container via
+ * `/var/run/docker.sock`. Supports both the zero-config `updater` Compose
+ * profile (named volumes, no CONSOLE_INSTALL_DIR/override) and legacy 1.12
+ * Compose layouts that set `SYSTEM_UPDATE_COMPOSE_ROOT`.
+ */
+export async function discoverDockerInstallation(
+  options?: DiscoverDockerOptions,
+): Promise<DiscoveredDockerContext> {
+  const initialComposeRoot =
+    options?.composeRoot ?? process.env.SYSTEM_UPDATE_COMPOSE_ROOT;
+  let paths = resolveDockerPaths({
+    options,
+    composeRoot: initialComposeRoot ? resolve(initialComposeRoot) : undefined,
+  });
+  const engine = new DockerEngine(paths.socketPath);
+  const discoveryBlockers: Blocker[] = [];
+  const fallbackPlatform: Platform = {
+    os: 'linux',
+    arch: process.arch === 'arm64' ? 'arm64' : 'x64',
+    libc: 'musl',
+  };
+  const fallbackContext = async (error: unknown, plat: Platform) =>
+    buildFallbackContext(
+      error,
+      await resolveFallbackInstallationId(paths.stateDir, paths.stateIsolated),
+      plat,
+      paths,
+    );
+
+  let daemonInfo: { OSType: string; Architecture?: string };
+  let self: DockerContainer;
+  let apiVersion: string;
+  try {
+    apiVersion = await engine.apiVersion();
+    daemonInfo = await engine.info();
+    self = await engine.inspect(
+      options?.selfContainerId ?? detectSelfContainerId(),
+    );
+  } catch (error) {
+    return fallbackContext(error, fallbackPlatform);
+  }
+
+  const platform = resolveDaemonPlatform(
+    daemonInfo,
+    fallbackPlatform.arch,
+    discoveryBlockers,
+  );
+  const selfEnv = parseEnvList(self.Config.Env);
+  const isDedicatedUpdater = Boolean(
+    process.env.SYSTEM_UPDATE_ROLE === 'updater' ||
+    selfEnv.SYSTEM_UPDATE_ROLE === 'updater' ||
+    self.Config.Labels?.['com.docker.compose.service'] === 'updater',
+  );
+  if (!isDedicatedUpdater) {
+    return fallbackContext(
+      new UpdateError(
+        'DOCKER_LAYOUT_UNSUPPORTED',
+        'Automatic Docker updates require the dedicated updater container (enable COMPOSE_PROFILES=updater).',
+      ),
+      platform,
+    );
+  }
+
+  const composeRootRaw =
+    options?.composeRoot ??
+    process.env.SYSTEM_UPDATE_COMPOSE_ROOT ??
+    selfEnv.SYSTEM_UPDATE_COMPOSE_ROOT;
+  const composeRoot = composeRootRaw ? resolve(composeRootRaw) : undefined;
+  const control = self;
+
+  const resolved = await resolveUpdaterPathsAndBackend({
+    engine,
+    control,
+    selfEnv,
+    composeRoot,
+    options,
+    discoveryBlockers,
+  });
+  paths = resolved.paths;
+  const backend = resolved.backend;
+
+  const stateWritableMount = validateControlMounts({
+    control,
+    paths,
+    isLegacyComposeRoot: Boolean(composeRoot),
+    discoveryBlockers,
+  });
+
+  let web: DockerContainer | null = null;
+  if (backend) {
+    try {
+      web = await findPairedWebContainer(
+        engine,
+        backend,
+        process.env.SYSTEM_UPDATE_WEB_CONTAINER ??
+          selfEnv.SYSTEM_UPDATE_WEB_CONTAINER,
+      );
+    } catch (error) {
+      discoveryBlockers.push(safeError(error).blocker());
+    }
+  }
+
+  validateBusinessStorageAndFences({
+    control,
+    backend,
+    web,
+    paths,
+    discoveryBlockers,
+  });
+  validateManagedContainerContracts({
+    updater: control,
+    backend,
+    web,
+    apiVersion,
+    blockers: discoveryBlockers,
+  });
+
+  const installation = await finalizeDiscoveredInstallation({
+    engine,
+    control,
+    backend,
+    web,
+    platform,
+    paths,
+    composeRoot,
+    stateWritableMount,
+    healthReader: options?.healthReader ?? readHealth,
+    discoveryBlockers,
+  });
   return { installation, discoveryBlockers };
 }

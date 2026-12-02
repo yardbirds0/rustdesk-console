@@ -265,6 +265,28 @@ async function runDockerDaemon(): Promise<void> {
   });
 }
 
+async function loadJobInstallation(
+  store: UpdateStore,
+  expectedStateDir: string,
+  jobId: string | undefined,
+  mismatchMessage: string,
+): Promise<Installation> {
+  assert(
+    jobId && UUID.test(jobId),
+    'INVALID_ID',
+    'A valid update task identifier is required.',
+  );
+  await assertProtectedJobFile(expectedStateDir, jobId);
+  const record = await store.job(jobId);
+  validateInstallation(record.originalInstallation);
+  assert(
+    resolve(record.originalInstallation.stateDir) === resolve(expectedStateDir),
+    'INSTALLATION_INVALID',
+    mismatchMessage,
+  );
+  return record.originalInstallation;
+}
+
 export async function updaterMain(mode: string): Promise<void> {
   assert(
     ['updater', 'docker-daemon', 'worker', 'recover'].includes(mode),
@@ -285,45 +307,28 @@ export async function updaterMain(mode: string): Promise<void> {
   let store: UpdateStore;
 
   if (mode !== 'updater' && process.env.SYSTEM_UPDATE_STATE_DIR) {
-    assert(
-      jobId && UUID.test(jobId),
-      'INVALID_ID',
-      'A valid update task identifier is required.',
-    );
     const stateDir = resolve(process.env.SYSTEM_UPDATE_STATE_DIR);
     await assertProtectedStateDir(stateDir);
     store = new UpdateStore(stateDir);
     await store.initialize();
-    await assertProtectedJobFile(stateDir, jobId);
-    const record = await store.job(jobId);
-    validateInstallation(record.originalInstallation);
-    assert(
-      resolve(record.originalInstallation.stateDir) === stateDir,
-      'INSTALLATION_INVALID',
+    installation = await loadJobInstallation(
+      store,
+      stateDir,
+      jobId,
       'The persisted update job state directory does not match this worker.',
     );
-    installation = record.originalInstallation;
   } else {
     installation = await loadInstallation();
     await assertProtectedStateDir(installation.stateDir);
     store = new UpdateStore(installation.stateDir);
     await store.initialize();
     if (mode !== 'updater') {
-      assert(
-        jobId && UUID.test(jobId),
-        'INVALID_ID',
-        'A valid update task identifier is required.',
-      );
-      await assertProtectedJobFile(installation.stateDir, jobId);
-      const record = await store.job(jobId);
-      validateInstallation(record.originalInstallation);
-      assert(
-        resolve(record.originalInstallation.stateDir) ===
-          resolve(installation.stateDir),
-        'INSTALLATION_INVALID',
+      installation = await loadJobInstallation(
+        store,
+        installation.stateDir,
+        jobId,
         'The persisted update job state directory does not match the host installation.',
       );
-      installation = record.originalInstallation;
     }
   }
 

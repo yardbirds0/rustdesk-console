@@ -4,8 +4,10 @@ import { assert, safeError, UpdateError } from '../errors';
 import {
   DockerContainer,
   DockerEngine,
+  hasDynamicPublishedPorts,
   parseOfficialImage,
   usesLatestTag,
+  validateContainerApiCompatibility,
 } from './docker-engine';
 import {
   type ManagedRole,
@@ -550,4 +552,98 @@ export function collectLatestTagTargets(params: {
     }
   }
   return targets;
+}
+
+export function validateManagedContainerContracts(params: {
+  updater: DockerContainer | null;
+  backend: DockerContainer | null;
+  web: DockerContainer | null;
+  apiVersion: string;
+  blockers: Blocker[];
+  checkUpdaterRunning?: boolean;
+}): void {
+  const { updater, backend, web, apiVersion, blockers, checkUpdaterRunning } =
+    params;
+  const managed: readonly [DockerContainer | null, Component, string][] = [
+    [updater, 'backend', 'updater'],
+    [backend, 'backend', 'backend'],
+    [web, 'web', 'web'],
+  ];
+  for (const [container, role, label] of managed) {
+    if (!container) continue;
+    const apiIncompat = validateContainerApiCompatibility(
+      container,
+      apiVersion,
+    );
+    if (apiIncompat) {
+      blockers.push({
+        code: 'DOCKER_API_FEATURE_UNSUPPORTED',
+        message: `The ${label} container configuration is incompatible with the host Docker daemon: ${apiIncompat}`,
+      });
+    }
+    const orchestrator = detectUnsupportedOrchestrator(container);
+    if (orchestrator) {
+      blockers.push({
+        code: 'DEPLOYMENT_ORCHESTRATOR_UNSUPPORTED',
+        message: `Automatic updates are not supported for ${orchestrator}-managed containers; update through your orchestrator instead.`,
+      });
+    }
+    if (container.HostConfig?.AutoRemove === true) {
+      blockers.push({
+        code: 'DEPLOYMENT_AUTOREMOVE_UNSUPPORTED',
+        message: `The ${label} container has AutoRemove (--rm) enabled and cannot be stopped or rolled back safely. Recreate it without --rm before updating.`,
+      });
+    }
+    if (hasDynamicPublishedPorts(container)) {
+      blockers.push({
+        code: 'DEPLOYMENT_DYNAMIC_PORTS_UNSUPPORTED',
+        message: `The ${label} container uses dynamically allocated host ports. Switch to fixed host port bindings before using automatic updates.`,
+      });
+    }
+    if (!parseOfficialImage(container.Config.Image ?? '', role)) {
+      blockers.push({
+        code: 'UNTRUSTED_SOURCE',
+        message: `The ${label} container does not use an official Docker Hub, GHCR, or ACR image.`,
+      });
+    }
+  }
+  if (updater && backend) {
+    const backendSource = parseOfficialImage(
+      backend.Config.Image ?? '',
+      'backend',
+    );
+    const updaterSource = parseOfficialImage(
+      updater.Config.Image ?? '',
+      'backend',
+    );
+    if (
+      backendSource &&
+      updaterSource &&
+      backendSource.repository !== updaterSource.repository
+    ) {
+      blockers.push({
+        code: 'DEPLOYMENT_REGISTRY_MISMATCH',
+        message: `The updater and rustdesk-console containers use different official image repositories (${updaterSource.repository} vs ${backendSource.repository}). Align both containers to the same official registry before updating.`,
+      });
+    }
+  }
+  if (checkUpdaterRunning && updater && !isContainerRunning(updater)) {
+    blockers.push({
+      code: 'DEPLOYMENT_CONTAINER_STOPPED',
+      message:
+        'The updater container must be running before starting an update.',
+    });
+  }
+  if (backend && !isContainerRunning(backend)) {
+    blockers.push({
+      code: 'DEPLOYMENT_CONTAINER_STOPPED',
+      message: 'Start the rustdesk-console container before updating.',
+    });
+  }
+  if (web && !isContainerRunning(web)) {
+    blockers.push({
+      code: 'DEPLOYMENT_WEB_STOPPED',
+      message: 'Start the rustdesk-console-web container before updating.',
+    });
+  }
 }
