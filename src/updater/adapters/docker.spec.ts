@@ -2688,6 +2688,19 @@ describe('DockerDeployment end-to-end discovery, ACR update, and rollback', () =
     );
     backend.Mounts = structuredClone(origBackendMounts);
 
+    // 1b. Excluded hbbs/hbbr subdirectories (/data/management) must NOT trigger nested-mount blocker.
+    backend.Mounts.push({
+      Type: 'bind',
+      Source: '/srv/hbbs-management',
+      Destination: join(dataDir, 'management'),
+      RW: true,
+    });
+    const mgmtDisc = await discoverDockerInstallation();
+    expect(mgmtDisc.discoveryBlockers.map((b) => b.code)).not.toContain(
+      'DEPLOYMENT_NESTED_DATA_MOUNT_UNSUPPORTED',
+    );
+    backend.Mounts = structuredClone(origBackendMounts);
+
     // 2. API capability gates: VolumeOptions.Subpath requires >= 1.45, GwPriority requires >= 1.48.
     daemonApiVersion = '1.44';
     updater.HostConfig.Mounts = [
