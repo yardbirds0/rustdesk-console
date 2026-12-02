@@ -11,8 +11,12 @@ import {
   DEFAULT_ACR_DOMAIN,
   DockerContainer,
   DockerEngine,
+  type DockerVersionInfo,
   hasDynamicPublishedPorts,
+  MIN_DOCKER_API_VERSION,
+  negotiateDockerApiVersion,
   parseOfficialImage,
+  PREFERRED_DOCKER_API_VERSION,
   replacementConfig,
   resolvePlatformDigestFromGhcrIndex,
   usesLatestTag,
@@ -24,6 +28,10 @@ describe('DockerEngine API client and container replacement config', () => {
 
   async function startMockDaemon(
     handler: (req: IncomingMessage, body: unknown, res: ServerResponse) => void,
+    versionInfo: DockerVersionInfo = {
+      ApiVersion: '1.52',
+      MinAPIVersion: '1.44',
+    },
   ): Promise<DockerEngine> {
     requests.length = 0;
     server = createServer((req, res) => {
@@ -37,6 +45,11 @@ describe('DockerEngine API client and container replacement config', () => {
           url: req.url ?? '/',
           body: parsed,
         });
+        if (req.method === 'GET' && req.url === '/version') {
+          res.setHeader('Content-Type', 'application/json');
+          res.end(JSON.stringify(versionInfo));
+          return;
+        }
         handler(req, parsed, res);
       });
     });
@@ -116,7 +129,7 @@ describe('DockerEngine API client and container replacement config', () => {
   test('preserves HostConfig.NetworkMode as the primary network in /containers/create and connects extra networks afterward', async () => {
     const engine = await startMockDaemon((req, _body, res) => {
       res.setHeader('Content-Type', 'application/json');
-      if (req.url?.startsWith('/containers/create')) {
+      if (req.url?.includes('/containers/create')) {
         res.end(JSON.stringify({ Id: 'new-container-id' }));
       } else {
         res.end(JSON.stringify({}));
@@ -135,9 +148,12 @@ describe('DockerEngine API client and container replacement config', () => {
     });
 
     expect(id).toBe('new-container-id');
-    expect(requests).toHaveLength(2);
-    expect(requests[0].url).toBe('/containers/create?name=console-backend');
-    expect(requests[0].body).toMatchObject({
+    expect(requests).toHaveLength(3);
+    expect(requests[0].url).toBe('/version');
+    expect(requests[1].url).toBe(
+      '/v1.44/containers/create?name=console-backend',
+    );
+    expect(requests[1].body).toMatchObject({
       HostConfig: { NetworkMode: 'proj_rustdesk' },
       NetworkingConfig: {
         EndpointsConfig: {
@@ -148,14 +164,14 @@ describe('DockerEngine API client and container replacement config', () => {
     expect(
       Object.keys(
         (
-          requests[0].body as {
+          requests[1].body as {
             NetworkingConfig: { EndpointsConfig: Record<string, unknown> };
           }
         ).NetworkingConfig.EndpointsConfig,
       ),
     ).toEqual(['proj_rustdesk']);
-    expect(requests[1].url).toBe('/networks/proj_default/connect');
-    expect(requests[1].body).toEqual({
+    expect(requests[2].url).toBe('/v1.44/networks/proj_default/connect');
+    expect(requests[2].body).toEqual({
       Container: 'new-container-id',
       EndpointConfig: { Aliases: ['rustdesk-console'] },
     });
@@ -167,7 +183,7 @@ describe('DockerEngine API client and container replacement config', () => {
     let tamperAcrDigest = false;
     const engine = await startMockDaemon((req, _body, res) => {
       res.setHeader('Content-Type', 'application/json');
-      if (req.method === 'POST' && req.url?.startsWith('/images/create')) {
+      if (req.method === 'POST' && req.url?.includes('/images/create')) {
         res.end('{"status":"Pull complete"}\n');
         return;
       }
@@ -716,7 +732,7 @@ describe('DockerEngine API client and container replacement config', () => {
       const engine = await startMockDaemon((req, _body, res) => {
         if (
           req.method === 'POST' &&
-          req.url?.startsWith('/images/create') &&
+          req.url?.includes('/images/create') &&
           mode === 'stream-error'
         ) {
           res.write('{"status":"Pulling"}\n');
@@ -730,7 +746,7 @@ describe('DockerEngine API client and container replacement config', () => {
           );
           return;
         }
-        if (req.method === 'DELETE' && req.url?.startsWith('/images/')) {
+        if (req.method === 'DELETE' && req.url?.includes('/images/')) {
           res.statusCode = mode === 'untag-404' ? 404 : 200;
           res.end(mode === 'untag-404' ? '' : JSON.stringify([]));
           return;
@@ -840,5 +856,56 @@ describe('DockerEngine API client and container replacement config', () => {
     } finally {
       fetchSpy.mockRestore();
     }
+  });
+
+  test('negotiates Docker Engine API version against daemon capabilities and enforces minimum contract', async () => {
+    expect(MIN_DOCKER_API_VERSION).toBe('1.41');
+    expect(PREFERRED_DOCKER_API_VERSION).toBe('1.44');
+    expect(
+      negotiateDockerApiVersion({ ApiVersion: '1.52', MinAPIVersion: '1.44' }),
+    ).toBe('1.44');
+    expect(
+      negotiateDockerApiVersion({ ApiVersion: '1.41', MinAPIVersion: '1.12' }),
+    ).toBe('1.41');
+    expect(
+      negotiateDockerApiVersion({ ApiVersion: '1.55', MinAPIVersion: '1.48' }),
+    ).toBe('1.48');
+    expect(() =>
+      negotiateDockerApiVersion({ ApiVersion: '1.40', MinAPIVersion: '1.12' }),
+    ).toThrow(/1\.41 or newer/);
+    expect(() =>
+      negotiateDockerApiVersion({ ApiVersion: '1.45', MinAPIVersion: '1.46' }),
+    ).toThrow(/invalid Engine API version range/);
+    expect(() => negotiateDockerApiVersion({})).toThrow(/supported Engine API/);
+
+    // Older Synology-like daemon (1.41) -> caches /version once and prefixes /v1.41.
+    const legacyEngine = await startMockDaemon(
+      (_req, _body, res) => {
+        res.setHeader('Content-Type', 'application/json');
+        res.end(JSON.stringify({ OSType: 'linux', Architecture: 'x86_64' }));
+      },
+      { ApiVersion: '1.41', MinAPIVersion: '1.12' },
+    );
+    await legacyEngine.info();
+    await legacyEngine.info();
+    expect(requests.map((r) => r.url)).toEqual([
+      '/version',
+      '/v1.41/info',
+      '/v1.41/info',
+    ]);
+    await new Promise<void>((resolveClose) =>
+      server!.close(() => resolveClose()),
+    );
+    server = null;
+
+    // Unsupported daemon (< 1.41) rejects before sending endpoint mutations.
+    const oldEngine = await startMockDaemon(
+      (_req, _body, res) => res.end('{}'),
+      { ApiVersion: '1.40', MinAPIVersion: '1.12' },
+    );
+    await expect(oldEngine.info()).rejects.toMatchObject({
+      code: 'DOCKER_API_UNSUPPORTED',
+    });
+    expect(requests.map((r) => r.url)).toEqual(['/version']);
   });
 });

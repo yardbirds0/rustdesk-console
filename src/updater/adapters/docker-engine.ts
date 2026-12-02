@@ -109,8 +109,87 @@ function buildHttpError(
 const MAX_NDJSON_LINE_BYTES = 1024 * 1024;
 const MAX_ERROR_BODY_BYTES = 64 * 1024;
 
+export const MIN_DOCKER_API_VERSION = '1.41';
+export const PREFERRED_DOCKER_API_VERSION = '1.44';
+
+export interface DockerVersionInfo {
+  ApiVersion?: string;
+  MinAPIVersion?: string;
+  Version?: string;
+  Os?: string;
+  Arch?: string;
+}
+
+function parseApiVersion(version?: string): [number, number] | null {
+  if (!version) return null;
+  const match = /^(\d+)\.(\d+)$/.exec(version.trim());
+  if (!match) return null;
+  return [Number(match[1]), Number(match[2])];
+}
+
+function compareApiVersions(left: string, right: string): number {
+  const a = parseApiVersion(left);
+  const b = parseApiVersion(right);
+  if (!a || !b) return 0;
+  if (a[0] !== b[0]) return a[0] - b[0];
+  return a[1] - b[1];
+}
+
+export function negotiateDockerApiVersion(info: DockerVersionInfo): string {
+  const serverApi = info.ApiVersion?.trim();
+  assert(
+    serverApi && parseApiVersion(serverApi),
+    'DOCKER_API_UNSUPPORTED',
+    'Docker daemon did not report a supported Engine API version.',
+  );
+  assert(
+    compareApiVersions(serverApi, MIN_DOCKER_API_VERSION) >= 0,
+    'DOCKER_API_UNSUPPORTED',
+    `Automatic Docker updates require Docker Engine API ${MIN_DOCKER_API_VERSION} or newer (daemon reported ${serverApi}).`,
+  );
+  let target = PREFERRED_DOCKER_API_VERSION;
+  if (compareApiVersions(target, serverApi) > 0) {
+    target = serverApi;
+  }
+  const serverMin = info.MinAPIVersion?.trim();
+  if (serverMin && parseApiVersion(serverMin)) {
+    assert(
+      compareApiVersions(serverMin, serverApi) <= 0,
+      'DOCKER_API_UNSUPPORTED',
+      'Docker daemon reported an invalid Engine API version range.',
+    );
+    if (compareApiVersions(target, serverMin) < 0) {
+      target = serverMin;
+    }
+  }
+  return target;
+}
+
 export class DockerEngine {
+  private negotiatedVersionPromise: Promise<string> | null = null;
+
   constructor(readonly socket: string) {}
+
+  async apiVersion(): Promise<string> {
+    if (!this.negotiatedVersionPromise) {
+      this.negotiatedVersionPromise = this.version()
+        .then((info) => negotiateDockerApiVersion(info))
+        .catch((error) => {
+          this.negotiatedVersionPromise = null;
+          throw error;
+        });
+    }
+    return this.negotiatedVersionPromise;
+  }
+
+  private async resolveApiPath(path: string): Promise<string> {
+    if (path === '/version' || /^\/v\d+\.\d+(?:\/|$)/.test(path)) {
+      return path;
+    }
+    const version = await this.apiVersion();
+    const normalized = path.startsWith('/') ? path : `/${path}`;
+    return `/v${version}${normalized}`;
+  }
 
   private buildRequestOptions(
     method: string,
@@ -228,6 +307,7 @@ export class DockerEngine {
     path: string,
     timeout = 600_000,
   ): Promise<void> {
+    const resolvedPath = await this.resolveApiPath(path);
     return new Promise((resolveStream, rejectStream) => {
       let settled = false;
       const fail = (error: Error) => {
@@ -240,7 +320,12 @@ export class DockerEngine {
         settled = true;
         resolveStream();
       };
-      const options = this.buildRequestOptions('POST', path, timeout, {});
+      const options = this.buildRequestOptions(
+        'POST',
+        resolvedPath,
+        timeout,
+        {},
+      );
       const req = httpRequest(options, (response) => {
         const abort = (error: UpdateError) => {
           fail(error);
@@ -260,7 +345,12 @@ export class DockerEngine {
           });
           response.on('end', () =>
             fail(
-              buildHttpError('POST', path, status, Buffer.concat(errChunks)),
+              buildHttpError(
+                'POST',
+                resolvedPath,
+                status,
+                Buffer.concat(errChunks),
+              ),
             ),
           );
           response.on('error', () =>
@@ -395,10 +485,11 @@ export class DockerEngine {
     body?: unknown,
     timeout = 120_000,
   ): Promise<T> {
+    const resolvedPath = await this.resolveApiPath(path);
     const serialized = body === undefined ? undefined : JSON.stringify(body);
     const buf = await this.requestRaw(
       method,
-      path,
+      resolvedPath,
       serialized,
       'application/json',
       timeout,
@@ -415,6 +506,10 @@ export class DockerEngine {
         503,
       );
     }
+  }
+
+  version(): Promise<DockerVersionInfo> {
+    return this.call('GET', '/version');
   }
 
   info(): Promise<{

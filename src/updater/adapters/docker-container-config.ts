@@ -37,6 +37,8 @@ export interface DockerHostConfig extends Record<string, unknown> {
   DnsSearch?: string[] | null;
   DnsOptions?: string[] | null;
   NetworkMode?: string;
+  IpcMode?: string;
+  PidMode?: string;
   UTSMode?: string;
   AutoRemove?: boolean;
   RestartPolicy?: { Name: string; MaximumRetryCount?: number };
