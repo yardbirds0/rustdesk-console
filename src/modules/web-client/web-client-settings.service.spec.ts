@@ -296,6 +296,26 @@ describe('WebClientSettingsService', () => {
     expect(after.enabled).toBe(true);
     expect(after.idServerUrl).toBe('ws://hbbs:21118');
   });
+
+  it('notifies commit listeners immediately after transaction commit even if post-commit getSettings() fails', async () => {
+    await service.updateSettings(valid);
+    const committedEvents: Array<{ enabled: boolean }> = [];
+    service.onSettingsCommitted((committed) => {
+      committedEvents.push({ enabled: committed.enabled });
+    });
+
+    jest
+      .spyOn(service, 'getSettings')
+      .mockRejectedValueOnce(new Error('post-commit read timeout'));
+
+    await expect(service.updateSettings({ enabled: false })).rejects.toThrow(
+      'post-commit read timeout',
+    );
+    expect(committedEvents).toEqual([{ enabled: false }]);
+    await expect(service.getActiveConfig()).resolves.toMatchObject({
+      enabled: false,
+    });
+  });
 });
 
 describe('web client settings HTTP contract', () => {

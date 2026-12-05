@@ -66,6 +66,7 @@ export interface WebClientDeviceReadiness {
   consoleOnline: boolean;
   lastOnline: string | null;
   hbbsStatus: 'online' | 'offline' | 'banned' | 'unavailable';
+  hbbsStatusSource?: 'matched' | 'mismatched' | 'unavailable';
   version: string;
   webrtcCapable: boolean;
 }
@@ -113,6 +114,33 @@ export const DEFAULT_LOCAL_DISCOVERY_CANDIDATES: readonly LocalDiscoveryCandidat
       relayServerUrl: 'ws://127.0.0.1:21119',
     },
   ];
+
+function normalizeComparableHost(raw: string): string {
+  const host = raw
+    .trim()
+    .toLowerCase()
+    .replace(/^\[|\]$/g, '');
+  if (host === 'localhost' || host === '127.0.0.1' || host === '::1') {
+    return '__loopback__';
+  }
+  return host;
+}
+
+function hostsReferToSameServer(
+  draftIdUrl: string | undefined,
+  managedHost: string | undefined,
+): boolean {
+  if (!draftIdUrl || !managedHost) return false;
+  try {
+    const parsed = new URL(draftIdUrl);
+    return (
+      normalizeComparableHost(parsed.hostname) ===
+      normalizeComparableHost(managedHost)
+    );
+  } catch {
+    return false;
+  }
+}
 
 function formatPeerVersion(version: number): {
   version: string;
@@ -436,6 +464,7 @@ export class WebClientProbeService {
   private async inspectViewerAndDevice(
     actorGuid: string | undefined,
     deviceUuid: string | undefined,
+    targetIdServerUrl: string | undefined,
   ): Promise<{
     viewer?: WebClientViewerPermissions;
     device?: WebClientDeviceReadiness;
@@ -547,11 +576,21 @@ export class WebClientProbeService {
             );
             let hbbsStatus: WebClientDeviceReadiness['hbbsStatus'] =
               'unavailable';
+            let hbbsStatusSource: WebClientDeviceReadiness['hbbsStatusSource'] =
+              'unavailable';
             if (enrichment?.available) {
-              const view = enrichment.byUuid.get(peer.uuid);
-              if (view?.banned) hbbsStatus = 'banned';
-              else if (view?.online) hbbsStatus = 'online';
-              else hbbsStatus = 'offline';
+              if (
+                hostsReferToSameServer(targetIdServerUrl, enrichment.sourceHost)
+              ) {
+                hbbsStatusSource = 'matched';
+                const view = enrichment.byUuid.get(peer.uuid);
+                if (view?.banned) hbbsStatus = 'banned';
+                else if (view?.online) hbbsStatus = 'online';
+                else hbbsStatus = 'offline';
+              } else {
+                hbbsStatus = 'unavailable';
+                hbbsStatusSource = 'mismatched';
+              }
             }
             const { version, webrtcCapable } = formatPeerVersion(peer.ver);
             device = {
@@ -563,6 +602,7 @@ export class WebClientProbeService {
               consoleOnline,
               lastOnline: peer.lastHeartbeat?.toISOString() ?? null,
               hbbsStatus,
+              hbbsStatusSource,
               version,
               webrtcCapable,
             };
@@ -680,7 +720,7 @@ export class WebClientProbeService {
               this.logger,
             )
           : Promise.resolve(undefined),
-        this.inspectViewerAndDevice(actorGuid, dto.deviceUuid),
+        this.inspectViewerAndDevice(actorGuid, dto.deviceUuid, effectiveIdRaw),
       ],
     );
 

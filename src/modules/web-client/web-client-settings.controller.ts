@@ -19,7 +19,6 @@ import {
 } from './dto/web-client-settings.dto';
 import { WebClientProbeService } from './web-client-probe.service';
 import { WebClientSettingsService } from './web-client-settings.service';
-import { WebClientService } from './web-client.service';
 
 /**
  * Web client settings controller
@@ -36,7 +35,6 @@ import { WebClientService } from './web-client.service';
 export class WebClientSettingsController {
   constructor(
     private readonly settings: WebClientSettingsService,
-    private readonly webClient: WebClientService,
     private readonly probeService: WebClientProbeService,
   ) {}
 
@@ -56,19 +54,8 @@ export class WebClientSettingsController {
   @Put()
   @ConsoleAuditAction('settings.web_client.update')
   @HttpCode(HttpStatus.OK)
-  async updateSettings(@Body() dto: UpdateWebClientSettingsDto) {
-    const result = await this.settings.updateSettings(dto);
-    this.webClient.applySnapshot({
-      enabled: result.enabled,
-      idServerUrl: result.idServerUrl || undefined,
-      relayServerUrl: result.relayServerUrl || undefined,
-      serverPublicKey: result.serverPublicKey || undefined,
-      allowedOrigin: result.allowedOrigin || undefined,
-      idUpstreamUrl: result.idUpstreamUrl || undefined,
-      relayUpstreamUrl: result.relayUpstreamUrl || undefined,
-      fallbackSiteFrontendUrl: result.siteFrontendOrigin || undefined,
-    });
-    return result;
+  updateSettings(@Body() dto: UpdateWebClientSettingsDto) {
+    return this.settings.updateSettings(dto);
   }
 
   /**

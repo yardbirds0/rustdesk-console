@@ -328,35 +328,83 @@ describe('网页远控配置边界', () => {
     expect(getActiveConfig).toHaveBeenCalledTimes(3);
   });
 
-  it('applySnapshot 立即生效禁用态并丢弃此前尚未返回的旧启用读取', async () => {
+  it('applyWebClientSettings 与 applySiteFrontendUrl 独立追踪已提交状态，避免并发旧站点覆盖、瞬时读失败与回读异常', async () => {
     let resolveStaleRead: ((value: ActiveWebClientSettings) => void) | null =
       null;
     let calls = 0;
     const getActiveConfig = jest.fn(() => {
       calls += 1;
-      if (calls === 1) return Promise.resolve({ ...valid });
-      return new Promise<ActiveWebClientSettings>((resolve) => {
-        resolveStaleRead = resolve;
-      });
+      if (calls === 1) {
+        return Promise.resolve({
+          ...valid,
+          allowedOrigin: '',
+          fallbackSiteFrontendUrl: 'https://site-a.example.com',
+        });
+      }
+      if (calls === 2) {
+        return new Promise<ActiveWebClientSettings>((resolve) => {
+          resolveStaleRead = resolve;
+        });
+      }
+      return Promise.reject(new Error('transient db outage'));
     });
 
-    const instance = new WebClientService({
-      getActiveConfig,
-    } as unknown as WebClientSettingsService);
+    let siteListener:
+      | ((
+          changedKeys?: readonly string[],
+          snapshot?: { site: { frontendUrl: string } },
+        ) => void | Promise<void>)
+      | undefined;
+
+    const instance = new WebClientService(
+      { getActiveConfig } as unknown as WebClientSettingsService,
+      {
+        onSettingsUpdated: (
+          cb: (
+            changedKeys?: readonly string[],
+            snapshot?: { site: { frontendUrl: string } },
+          ) => void | Promise<void>,
+        ) => {
+          siteListener = cb;
+          return () => {};
+        },
+      } as unknown as GeneralSettingsService,
+    );
     await instance.onModuleInit();
-    expect(instance.getConfiguration().enabled).toBe(true);
+    expect(instance.isOriginAllowed('https://site-a.example.com')).toBe(true);
+    expect(instance.isOriginAllowed('https://site-b.example.com')).toBe(false);
 
-    // Start an in-flight read that captured the pre-disable enabled snapshot.
+    // 1. Start an older refresh that still reads site A, while General Settings
+    //    commits site B. Even if subsequent DB reads fail, site B applies immediately.
     const staleRefresh = instance.refresh();
-    // Administrator disables Web Client and controller applies snapshot directly.
-    instance.applySnapshot({ enabled: false });
-    expect(instance.getConfiguration()).toEqual({ enabled: false });
-    expect(instance.isOriginAllowed('https://console.example.com')).toBe(false);
+    await siteListener?.(['site'], {
+      site: { frontendUrl: 'https://site-b.example.com' },
+    });
+    expect(instance.isOriginAllowed('https://site-a.example.com')).toBe(false);
+    expect(instance.isOriginAllowed('https://site-b.example.com')).toBe(true);
 
-    // The older in-flight read later resolves with enabled: true — must be ignored.
-    resolveStaleRead!({ ...valid });
+    // 2. Concurrent Web Client save finishes (without carrying stale site A);
+    //    must keep site B active rather than reverting to A.
+    instance.applyWebClientSettings({
+      ...valid,
+      allowedOrigin: '',
+    });
+    expect(instance.isOriginAllowed('https://site-a.example.com')).toBe(false);
+    expect(instance.isOriginAllowed('https://site-b.example.com')).toBe(true);
+
+    // 3. Stale in-flight read resolves later with old site A — must be ignored.
+    resolveStaleRead!({
+      ...valid,
+      allowedOrigin: '',
+      fallbackSiteFrontendUrl: 'https://site-a.example.com',
+    });
     await staleRefresh;
+    expect(instance.isOriginAllowed('https://site-a.example.com')).toBe(false);
+    expect(instance.isOriginAllowed('https://site-b.example.com')).toBe(true);
+
+    // 4. Disable commit applies immediately even with no follow-up DB read.
+    instance.applyWebClientSettings({ enabled: false });
     expect(instance.getConfiguration()).toEqual({ enabled: false });
-    expect(instance.isOriginAllowed('https://console.example.com')).toBe(false);
+    expect(instance.isOriginAllowed('https://site-b.example.com')).toBe(false);
   });
 });

@@ -52,7 +52,10 @@ export class GeneralSettingsService implements OnModuleInit {
   private deviceCloneIsolationCache = DEFAULT_DEVICE_CLONE_ISOLATION;
   private cacheGeneration = 0;
   private readonly updateListeners = new Set<
-    (changedKeys?: readonly string[]) => void | Promise<void>
+    (
+      changedKeys?: readonly string[],
+      snapshot?: GeneralSettingsDto,
+    ) => void | Promise<void>
   >();
 
   constructor(
@@ -63,7 +66,10 @@ export class GeneralSettingsService implements OnModuleInit {
 
   /** Register a callback notified whenever general settings are saved. */
   onSettingsUpdated(
-    listener: (changedKeys?: readonly string[]) => void | Promise<void>,
+    listener: (
+      changedKeys?: readonly string[],
+      snapshot?: GeneralSettingsDto,
+    ) => void | Promise<void>,
   ): () => void {
     this.updateListeners.add(listener);
     return () => {
@@ -276,7 +282,7 @@ export class GeneralSettingsService implements OnModuleInit {
     if (changed.length > 0) {
       for (const listener of this.updateListeners) {
         try {
-          await listener(changed);
+          await listener(changed, merged);
         } catch (error) {
           this.logger.warn(
             `General settings update listener failed: ${String(error)}`,

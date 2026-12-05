@@ -12,6 +12,7 @@ import {
   WebClientSettingsService,
   type ActiveWebClientSettings,
   type ValidatedWebClientConfig,
+  type WebClientSettings,
 } from './web-client-settings.service';
 
 export type WebClientConfiguration =
@@ -40,10 +41,15 @@ type WebClientState =
 export class WebClientService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(WebClientService.name);
   private state: WebClientState = { kind: 'disabled' };
+  private rawSettings?: WebClientSettings;
+  private siteFrontendUrl = '';
+  private hasSiteFrontendUrl = false;
   private unsubscribeGeneral?: () => void;
+  private unsubscribeSettings?: () => void;
   private inFlightRefresh?: Promise<void>;
   private refreshPending = false;
-  private refreshGen = 0;
+  private settingsGen = 0;
+  private siteGen = 0;
 
   constructor(
     private readonly settings: WebClientSettingsService,
@@ -52,10 +58,20 @@ export class WebClientService implements OnModuleInit, OnModuleDestroy {
   ) {}
 
   async onModuleInit(): Promise<void> {
+    this.unsubscribeSettings?.();
+    this.unsubscribeSettings = this.settings.onSettingsCommitted?.(
+      (committed) => {
+        this.applyWebClientSettings(committed);
+      },
+    );
     this.unsubscribeGeneral?.();
     this.unsubscribeGeneral = this.generalSettings?.onSettingsUpdated(
-      (changedKeys) => {
+      (changedKeys, snapshot) => {
         if (changedKeys && !changedKeys.includes('site')) return;
+        if (snapshot?.site && typeof snapshot.site.frontendUrl === 'string') {
+          this.applySiteFrontendUrl(snapshot.site.frontendUrl);
+          if (this.rawSettings) return;
+        }
         return this.refresh();
       },
     );
@@ -63,6 +79,8 @@ export class WebClientService implements OnModuleInit, OnModuleDestroy {
   }
 
   onModuleDestroy(): void {
+    this.unsubscribeSettings?.();
+    this.unsubscribeSettings = undefined;
     this.unsubscribeGeneral?.();
     this.unsubscribeGeneral = undefined;
   }
@@ -87,17 +105,31 @@ export class WebClientService implements OnModuleInit, OnModuleDestroy {
   }
 
   /**
-   * Immediately apply a validated persisted settings snapshot to the live
-   * runtime state and invalidate any older in-flight refresh read so a
-   * concurrent stale read can never resurrect an outdated enabled state.
+   * Immediately apply committed web-client settings without clobbering the
+   * independently tracked general site frontend URL.
    */
-  applySnapshot(settings: ActiveWebClientSettings): void {
-    this.refreshGen += 1;
-    this.applyResolvedState(settings);
+  applyWebClientSettings(committed: WebClientSettings): void {
+    this.settingsGen += 1;
+    this.rawSettings = { ...committed };
+    this.recomputeState();
+  }
+
+  /**
+   * Immediately apply a committed general site frontend URL without requiring
+   * an extra database round-trip that could fail on a transient blip.
+   */
+  applySiteFrontendUrl(frontendUrl: string): void {
+    this.siteGen += 1;
+    this.siteFrontendUrl = frontendUrl || '';
+    this.hasSiteFrontendUrl = true;
+    if (this.rawSettings) {
+      this.recomputeState();
+    }
   }
 
   private async runSingleRefresh(): Promise<void> {
-    const gen = ++this.refreshGen;
+    const startSettingsGen = this.settingsGen;
+    const startSiteGen = this.siteGen;
     let settings: ActiveWebClientSettings;
     try {
       settings = await this.settings.getActiveConfig();
@@ -105,19 +137,29 @@ export class WebClientService implements OnModuleInit, OnModuleDestroy {
       this.logger.warn(`Unable to load web client settings: ${String(error)}`);
       return;
     }
-    if (gen !== this.refreshGen) return;
-    this.applyResolvedState(settings);
+    if (startSettingsGen === this.settingsGen) {
+      this.settingsGen += 1;
+      const { fallbackSiteFrontendUrl: _ignored, ...raw } = settings;
+      this.rawSettings = raw;
+    }
+    if (startSiteGen === this.siteGen) {
+      this.siteGen += 1;
+      this.siteFrontendUrl = settings.fallbackSiteFrontendUrl ?? '';
+      this.hasSiteFrontendUrl = true;
+    }
+    this.recomputeState();
   }
 
-  private applyResolvedState(settings: ActiveWebClientSettings): void {
-    if (!settings.enabled) {
+  private recomputeState(): void {
+    const settings = this.rawSettings;
+    if (!settings || !settings.enabled) {
       this.state = { kind: 'disabled' };
       return;
     }
     try {
       const config = resolveWebClientSettings(
         settings,
-        settings.fallbackSiteFrontendUrl,
+        this.hasSiteFrontendUrl ? this.siteFrontendUrl : undefined,
       );
       if (config) {
         this.state = {

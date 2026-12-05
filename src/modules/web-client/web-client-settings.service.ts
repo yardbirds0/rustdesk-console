@@ -315,6 +315,9 @@ export function resolveWebClientSettings(
 @Injectable()
 export class WebClientSettingsService {
   private readonly logger = new Logger(WebClientSettingsService.name);
+  private readonly commitListeners = new Set<
+    (committed: WebClientSettings) => void
+  >();
 
   /** Setting category */
   private readonly CATEGORY = 'webClient';
@@ -336,6 +339,19 @@ export class WebClientSettingsService {
     @Optional()
     private readonly generalSettings?: GeneralSettingsService,
   ) {}
+
+  /**
+   * Register a synchronous listener invoked immediately after a settings
+   * transaction commits, before any follow-up response view read.
+   */
+  onSettingsCommitted(
+    listener: (committed: WebClientSettings) => void,
+  ): () => void {
+    this.commitListeners.add(listener);
+    return () => {
+      this.commitListeners.delete(listener);
+    };
+  }
 
   /**
    * Get raw web client settings plus the site frontend URL fallback
@@ -526,8 +542,28 @@ export class WebClientSettingsService {
 
     if (Object.keys(updates).length > 0)
       await this.setMultipleSettings(updates);
+
+    const committed: WebClientSettings = {
+      ...merged,
+      allowedOrigin:
+        dto.allowedOrigin !== undefined &&
+        validated &&
+        !validated.allowedOriginInherited
+          ? validated.allowedOrigins.join('\n')
+          : merged.allowedOrigin,
+    };
+    for (const listener of this.commitListeners) {
+      try {
+        listener(committed);
+      } catch (error) {
+        this.logger.warn(
+          `Web client settings commit listener failed: ${String(error)}`,
+        );
+      }
+    }
+
     this.logger.log('Web client configuration updated');
-    return this.getSettings(fallbackSiteFrontendUrl);
+    return this.getSettings();
   }
 
   private async readSiteFrontendUrl(throwOnError = false): Promise<string> {

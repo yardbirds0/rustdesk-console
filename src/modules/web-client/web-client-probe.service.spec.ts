@@ -289,6 +289,7 @@ describe('WebClientProbeService', () => {
       enrich: jest.fn().mockResolvedValue({
         available: true,
         checked_at: '2026-12-04T00:00:00.000Z',
+        sourceHost: '127.0.0.1',
         byUuid: new Map([
           [
             'peer-uuid-1',
@@ -333,6 +334,7 @@ describe('WebClientProbeService', () => {
       deviceStatus: 'ACTIVE',
       consoleOnline: true,
       hbbsStatus: 'online',
+      hbbsStatusSource: 'matched',
       version: '1.5.2',
       webrtcCapable: true,
     });
@@ -341,6 +343,7 @@ describe('WebClientProbeService', () => {
     (presence.enrich as jest.Mock).mockResolvedValueOnce({
       available: true,
       checked_at: '2026-12-04T00:00:00.000Z',
+      sourceHost: 'localhost',
       byUuid: new Map([
         [
           'peer-uuid-1',
@@ -368,8 +371,44 @@ describe('WebClientProbeService', () => {
       deviceStatus: 'DUPLICATE',
       consoleOnline: false,
       hbbsStatus: 'banned',
+      hbbsStatusSource: 'matched',
       version: '1.3.9',
       webrtcCapable: false,
+    });
+
+    // When Server Management points to hbbs A while draft probes hbbs B,
+    // do not attribute A's presence/ban status to B.
+    (peerRepo.count as jest.Mock).mockResolvedValueOnce(1);
+    (presence.enrich as jest.Mock).mockResolvedValueOnce({
+      available: true,
+      checked_at: '2026-12-04T00:00:00.000Z',
+      sourceHost: 'hbbs-server-a.internal',
+      byUuid: new Map([
+        [
+          'peer-uuid-1',
+          {
+            registered: true,
+            online: true,
+            ip: '1.2.3.4',
+            address: null,
+            last_registration_age_seconds: 5,
+            banned: false,
+            anomaly: null,
+          },
+        ],
+      ]),
+    });
+    const mismatched = await fullService.probe(
+      {
+        idServerUrl: `ws://127.0.0.1:${wsPort}`,
+        deviceUuid: 'peer-uuid-1',
+      },
+      'actor-1',
+    );
+    expect(mismatched.device).toMatchObject({
+      found: true,
+      hbbsStatus: 'unavailable',
+      hbbsStatusSource: 'mismatched',
     });
   });
 
