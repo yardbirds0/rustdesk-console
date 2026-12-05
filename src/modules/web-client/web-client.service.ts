@@ -1,47 +1,94 @@
 import {
   Injectable,
   Logger,
+  OnModuleDestroy,
   OnModuleInit,
+  Optional,
   ServiceUnavailableException,
 } from '@nestjs/common';
+import { GeneralSettingsService } from '../settings/services/general-settings.service';
 import {
   resolveWebClientSettings,
   WebClientSettingsService,
+  type ActiveWebClientSettings,
   type ValidatedWebClientConfig,
-  type WebClientSettings,
 } from './web-client-settings.service';
 
 export type WebClientConfiguration =
   | { enabled: false }
   | {
       enabled: true;
-      idServerUrl: string;
-      relayServerUrl: string;
       serverPublicKey: string;
+      gatewayPath: '/api/web-client/socket';
     };
 
 type WebClientState =
   | { kind: 'disabled' }
   | { kind: 'invalid' }
-  | { kind: 'enabled'; config: ValidatedWebClientConfig };
+  | {
+      kind: 'enabled';
+      config: ValidatedWebClientConfig;
+      allowedOriginsSet: ReadonlySet<string>;
+    };
 
 // Reads the persisted web client configuration into an in-memory snapshot so
 // the WebSocket gateway and session service keep their synchronous contract.
-// The snapshot is refreshed at startup and after every settings update; a
-// database error keeps the previous snapshot instead of degrading service.
+// The snapshot is refreshed at startup, after every web-client settings update,
+// and whenever general settings change (for site.frontendUrl origin fallback);
+// a database error keeps the previous snapshot instead of degrading service.
 @Injectable()
-export class WebClientService implements OnModuleInit {
+export class WebClientService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(WebClientService.name);
   private state: WebClientState = { kind: 'disabled' };
+  private unsubscribeGeneral?: () => void;
+  private inFlightRefresh?: Promise<void>;
+  private refreshPending = false;
 
-  constructor(private readonly settings: WebClientSettingsService) {}
+  constructor(
+    private readonly settings: WebClientSettingsService,
+    @Optional()
+    private readonly generalSettings?: GeneralSettingsService,
+  ) {}
 
   async onModuleInit(): Promise<void> {
+    this.unsubscribeGeneral?.();
+    this.unsubscribeGeneral = this.generalSettings?.onSettingsUpdated(
+      (changedKeys) => {
+        if (changedKeys && !changedKeys.includes('site')) return;
+        return this.refresh();
+      },
+    );
     await this.refresh();
   }
 
+  onModuleDestroy(): void {
+    this.unsubscribeGeneral?.();
+    this.unsubscribeGeneral = undefined;
+  }
+
   async refresh(): Promise<void> {
-    let settings: WebClientSettings;
+    if (this.inFlightRefresh) {
+      this.refreshPending = true;
+      return this.inFlightRefresh;
+    }
+    const run = (async () => {
+      do {
+        this.refreshPending = false;
+        await this.runSingleRefresh();
+      } while (this.refreshPending);
+    })();
+    this.inFlightRefresh = run;
+    try {
+      await run;
+    } finally {
+      if (this.inFlightRefresh === run) {
+        this.inFlightRefresh = undefined;
+      }
+    }
+  }
+
+  private async runSingleRefresh(): Promise<void> {
+    let settings: ActiveWebClientSettings;
     try {
       settings = await this.settings.getActiveConfig();
     } catch (error) {
@@ -53,9 +100,19 @@ export class WebClientService implements OnModuleInit {
       return;
     }
     try {
-      const config = resolveWebClientSettings(settings);
-      if (config) this.state = { kind: 'enabled', config };
-      else this.state = { kind: 'disabled' };
+      const config = resolveWebClientSettings(
+        settings,
+        settings.fallbackSiteFrontendUrl,
+      );
+      if (config) {
+        this.state = {
+          kind: 'enabled',
+          config,
+          allowedOriginsSet: new Set(config.allowedOrigins),
+        };
+      } else {
+        this.state = { kind: 'disabled' };
+      }
     } catch {
       this.state = { kind: 'invalid' };
     }
@@ -64,28 +121,32 @@ export class WebClientService implements OnModuleInit {
   getConfiguration(): WebClientConfiguration {
     if (this.state.kind === 'invalid') return this.unavailable();
     if (this.state.kind === 'disabled') return { enabled: false };
-    const { config } = this.state;
     return {
       enabled: true,
-      idServerUrl: config.idServerUrl,
-      relayServerUrl: config.relayServerUrl,
-      serverPublicKey: config.serverPublicKey,
+      serverPublicKey: this.state.config.serverPublicKey,
+      gatewayPath: '/api/web-client/socket',
     };
   }
 
-  getAllowedOrigin(): string {
+  getAllowedOrigins(): ReadonlySet<string> {
     this.requireConfiguration();
     if (this.state.kind !== 'enabled') return this.unavailable();
-    return this.state.config.allowedOrigin;
+    return this.state.allowedOriginsSet;
+  }
+
+  isOriginAllowed(origin: string | undefined): boolean {
+    return (
+      this.state.kind === 'enabled' &&
+      typeof origin === 'string' &&
+      this.state.allowedOriginsSet.has(origin)
+    );
   }
 
   getUpstream(phase: 'rendezvous' | 'relay'): string {
-    const configuration = this.requireConfiguration();
+    this.requireConfiguration();
     if (this.state.kind !== 'enabled') return this.unavailable();
     const { config } = this.state;
-    return phase === 'rendezvous'
-      ? (config.idUpstreamUrl ?? configuration.idServerUrl)
-      : (config.relayUpstreamUrl ?? configuration.relayServerUrl);
+    return phase === 'rendezvous' ? config.idServerUrl : config.relayServerUrl;
   }
 
   requireConfiguration(): Extract<WebClientConfiguration, { enabled: true }> {

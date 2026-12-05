@@ -1,14 +1,17 @@
 import { BadRequestException, NotFoundException } from '@nestjs/common';
 import { DataSource, Repository } from 'typeorm';
 import { SystemSetting } from '../settings/entities/system-setting.entity';
+import type { GeneralSettingsService } from '../settings/services/general-settings.service';
 import { UpdateWebClientSettingsDto } from './dto/web-client-settings.dto';
 import { WebClientSettingsService } from './web-client-settings.service';
 
+const KEY = Buffer.alloc(32, 7).toString('base64');
+
 const valid = {
   enabled: true,
-  idServerUrl: 'wss://console.example.com/ws/id',
-  relayServerUrl: 'wss://console.example.com/ws/relay',
-  serverPublicKey: Buffer.alloc(32, 7).toString('base64'),
+  idServerUrl: 'ws://hbbs:21118',
+  relayServerUrl: 'ws://hbbr:21119',
+  serverPublicKey: KEY,
   allowedOrigin: 'https://console.example.com',
 };
 
@@ -16,6 +19,8 @@ describe('WebClientSettingsService', () => {
   let dataSource: DataSource;
   let repository: Repository<SystemSetting>;
   let service: WebClientSettingsService;
+  let siteFrontendUrl: string;
+  let generalSettings: { getSiteSettings: jest.Mock };
 
   beforeEach(async () => {
     dataSource = new DataSource({
@@ -28,7 +33,21 @@ describe('WebClientSettingsService', () => {
     });
     await dataSource.initialize();
     repository = dataSource.getRepository(SystemSetting);
-    service = new WebClientSettingsService(repository);
+    siteFrontendUrl = '';
+    generalSettings = {
+      getSiteSettings: jest.fn(() =>
+        Promise.resolve({
+          frontendUrl: siteFrontendUrl,
+          backendUrl: '',
+          effectiveFrontendUrl: siteFrontendUrl || 'http://localhost:3000',
+          effectiveBackendUrl: siteFrontendUrl || 'http://localhost:3000',
+        }),
+      ),
+    };
+    service = new WebClientSettingsService(
+      repository,
+      generalSettings as unknown as GeneralSettingsService,
+    );
   });
 
   afterEach(async () => {
@@ -56,26 +75,48 @@ describe('WebClientSettingsService', () => {
     });
   });
 
-  it('rejects enabling without the required fields', async () => {
+  it('rejects enabling without required fields and reports all field issues at once', async () => {
+    try {
+      await service.updateSettings({ enabled: true });
+      throw new Error('Expected BadRequestException');
+    } catch (error: unknown) {
+      expect(error).toBeInstanceOf(BadRequestException);
+      const response = (error as BadRequestException).getResponse() as {
+        issues: { field: string }[];
+      };
+      expect(response.issues.map((item) => item.field)).toEqual([
+        'idServerUrl',
+        'relayServerUrl',
+        'serverPublicKey',
+        'allowedOrigin',
+      ]);
+    }
     await expect(
-      service.updateSettings({ enabled: true }),
-    ).rejects.toBeInstanceOf(BadRequestException);
-    await expect(
-      service.updateSettings({ ...valid, idServerUrl: 'ws://insecure/ws' }),
+      service.updateSettings({
+        ...valid,
+        idServerUrl: 'https://not-websocket/ws',
+      }),
     ).rejects.toBeInstanceOf(BadRequestException);
     await expect(
       service.updateSettings({ ...valid, serverPublicKey: 'not-base64' }),
     ).rejects.toBeInstanceOf(BadRequestException);
     await expect(
-      service.updateSettings({ ...valid, allowedOrigin: 'http://insecure' }),
+      service.updateSettings({
+        ...valid,
+        allowedOrigin: 'http://console.example.com',
+      }),
+    ).rejects.toBeInstanceOf(BadRequestException);
+    await expect(
+      service.updateSettings({
+        ...valid,
+        allowedOrigin: 'http://192.168.1.10:21114',
+      }),
     ).rejects.toBeInstanceOf(BadRequestException);
     // Nothing was persisted by the rejected updates.
     await expect(repository.count()).resolves.toBe(0);
   });
 
   it('rejects URLs without an explicit authority', async () => {
-    // Special-scheme forms parse as wss:// URLs but must not be accepted;
-    // they previously crashed validation with a TypeError instead of a 400.
     await expect(
       service.updateSettings({
         ...valid,
@@ -85,32 +126,89 @@ describe('WebClientSettingsService', () => {
     await expect(
       service.updateSettings({
         ...valid,
-        relayServerUrl: 'wss:/console.example.com/ws/relay',
+        relayServerUrl: 'ws:/hbbr:21119',
+      }),
+    ).rejects.toBeInstanceOf(BadRequestException);
+    await expect(
+      service.updateSettings({
+        ...valid,
+        allowedOrigin: 'https:console.example.com',
       }),
     ).rejects.toBeInstanceOf(BadRequestException);
     await expect(repository.count()).resolves.toBe(0);
   });
 
-  it('stores a valid enabled configuration and reads it back', async () => {
+  it('accepts ws:// and wss:// server URLs, trims public keys, and normalizes multi-origin lists', async () => {
     const result = await service.updateSettings({
-      ...valid,
-      idUpstreamUrl: 'ws://hbbs:21118',
+      enabled: true,
+      idServerUrl: '  ws://hbbs:21118  ',
+      relayServerUrl: 'wss://relay.example.com/ws/relay',
+      serverPublicKey: `${KEY}\n`,
+      allowedOrigin:
+        'https://CONSOLE.example.com:443/, http://localhost:21114/\nhttp://127.0.0.1:21114\nhttp://[::1]:21114',
     });
     expect(result).toMatchObject({
       enabled: true,
-      idServerUrl: valid.idServerUrl,
-      relayServerUrl: valid.relayServerUrl,
-      serverPublicKey: valid.serverPublicKey,
-      allowedOrigin: valid.allowedOrigin,
-      idUpstreamUrl: 'ws://hbbs:21118',
-      relayUpstreamUrl: '',
+      idServerUrl: 'ws://hbbs:21118',
+      relayServerUrl: 'wss://relay.example.com/ws/relay',
+      serverPublicKey: KEY,
+      allowedOrigin:
+        'https://console.example.com\nhttp://localhost:21114\nhttp://127.0.0.1:21114\nhttp://[::1]:21114',
+      effectiveAllowedOrigins: [
+        'https://console.example.com',
+        'http://localhost:21114',
+        'http://127.0.0.1:21114',
+        'http://[::1]:21114',
+      ],
+      allowedOriginInherited: false,
     });
-    await expect(service.getSettings()).resolves.toMatchObject({
+  });
+
+  it('inherits allowedOrigin from General Settings site.frontendUrl when left blank', async () => {
+    siteFrontendUrl = 'https://console.example.com:8443/app/';
+    const result = await service.updateSettings({
       enabled: true,
+      idServerUrl: 'ws://hbbs:21118',
+      relayServerUrl: 'ws://hbbr:21119',
+      serverPublicKey: KEY,
+      allowedOrigin: '',
     });
-    const active = await service.getActiveConfig();
-    expect(active.enabled).toBe(true);
-    expect(active.idUpstreamUrl).toBe('ws://hbbs:21118');
+    expect(result).toMatchObject({
+      enabled: true,
+      allowedOrigin: '',
+      effectiveAllowedOrigins: ['https://console.example.com:8443'],
+      allowedOriginInherited: true,
+      siteFrontendOrigin: 'https://console.example.com:8443',
+    });
+  });
+
+  it('merges legacy upstream overrides on read and clears them when unified URLs are saved', async () => {
+    await service.updateSettings({
+      enabled: true,
+      idServerUrl: 'wss://console.example.com/ws/id',
+      relayServerUrl: 'wss://console.example.com/ws/relay',
+      idUpstreamUrl: 'ws://hbbs:21118',
+      relayUpstreamUrl: 'ws://hbbr:21119',
+      serverPublicKey: KEY,
+      allowedOrigin: 'https://console.example.com',
+    });
+    // Unified view exposes the effective upstream addresses directly.
+    await expect(service.getSettings()).resolves.toMatchObject({
+      idServerUrl: 'ws://hbbs:21118',
+      relayServerUrl: 'ws://hbbr:21119',
+      idUpstreamUrl: 'ws://hbbs:21118',
+      relayUpstreamUrl: 'ws://hbbr:21119',
+    });
+    // Saving the unified field clears the legacy override so it cannot shadow updates.
+    const updated = await service.updateSettings({
+      idServerUrl: 'ws://hbbs-new:21118',
+    });
+    expect(updated).toMatchObject({
+      idServerUrl: 'ws://hbbs-new:21118',
+      idUpstreamUrl: '',
+      relayServerUrl: 'ws://hbbr:21119',
+      relayUpstreamUrl: 'ws://hbbr:21119',
+    });
   });
 
   it('validates the merged configuration on partial updates', async () => {
@@ -122,9 +220,37 @@ describe('WebClientSettingsService', () => {
     await expect(
       service.updateSettings({ enabled: true, allowedOrigin: 'nope' }),
     ).rejects.toBeInstanceOf(BadRequestException);
+    await expect(
+      service.updateSettings({ enabled: true, allowedOrigin: ',,,' }),
+    ).rejects.toBeInstanceOf(BadRequestException);
+    await expect(
+      service.updateSettings({
+        enabled: true,
+        allowedOrigin: 'http://.localhost:21114',
+      }),
+    ).rejects.toBeInstanceOf(BadRequestException);
     await expect(service.getSettings()).resolves.toMatchObject({
       enabled: false,
     });
+  });
+
+  it('rejects null string fields with 400 and propagates site-settings failures to getActiveConfig', async () => {
+    await expect(
+      service.updateSettings({
+        idServerUrl: null as unknown as string,
+      }),
+    ).rejects.toBeInstanceOf(BadRequestException);
+
+    const failingGeneral = {
+      getSiteSettings: jest.fn().mockRejectedValue(new Error('db offline')),
+    } as unknown as GeneralSettingsService;
+    const withFailingGeneral = new WebClientSettingsService(
+      repository,
+      failingGeneral,
+    );
+    await expect(withFailingGeneral.getActiveConfig()).rejects.toThrow(
+      'db offline',
+    );
   });
 });
 
