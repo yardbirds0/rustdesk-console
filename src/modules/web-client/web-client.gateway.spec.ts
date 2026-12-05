@@ -745,12 +745,18 @@ describe('Web client gateway real WebSocket integration', () => {
     const probe = gateway.issueProbeTicket([draftOrigin]);
 
     // Presenting draft-bound ticket from configured ORIGIN fails 4403 and burns the ticket.
+    const draftSocket = await connect('/api/web-client/socket', draftOrigin);
+    const draftEnd = closed(draftSocket);
     const wrongOriginSocket = await connect('/api/web-client/socket', ORIGIN);
     const wrongEnd = closed(wrongOriginSocket);
     wrongOriginSocket.send(JSON.stringify({ probe: probe.ticket }));
     expect(await wrongEnd).toBe(4403);
 
-    // Replaying the burned ticket on the original allowed origin also fails 4403.
+    // Presenting the burned original ticket on its allowed draftOrigin also fails 4403.
+    draftSocket.send(JSON.stringify({ probe: probe.ticket }));
+    expect(await draftEnd).toBe(4403);
+
+    // Replaying a successfully redeemed ticket on the same allowed origin also fails 4403.
     const replayProbe = gateway.issueProbeTicket([ORIGIN]);
     const first = await connect('/api/web-client/socket', ORIGIN);
     const firstEnd = closed(first);

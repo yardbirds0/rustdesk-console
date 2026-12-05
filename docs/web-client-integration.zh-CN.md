@@ -20,7 +20,7 @@ ID 服务器与中继服务器地址仅由 Console 后端网关使用，不会�
 
 超级管理员可通过 `POST /api/settings/web-client/probe` 对当前草稿或已保存配置执行实时探测：后端并发测试与 `hbbs`/`hbbr` 的 WebSocket 握手延迟，并签发一枚 15 秒单次有效的网关探测票据，供前端验证浏览器经反向代理到 `/api/web-client/socket` 的 WebSocket Upgrade 通路（即使尚未启用网页客户端也可提前测试，且探测票据不能访问上游）。
 
-反向代理须将 `/api/web-client/socket` 的 WebSocket Upgrade 转发到 Console 并保留原始 `Origin`、允许长连接。配套前端的 Docker Nginx 与原生前端二进制均已支持 WebSocket Upgrade 转发。原生 TCP/UDP 端口和服务器密钥继续保留；如需严格防止技术用户绕过 Console 角色控制，建议在部署层进一步关闭公开 `/ws/id`、`/ws/relay` 与裸 21118/21119 端口的浏览器直通旁路，具体示例与兼容边界见 [网关部署说明](../deploy/web-client-gateway/README.zh-CN.md)。仅完成设置表单并不能替代外层反向代理的 WebSocket 转发配置。
+反向代理须将 `/api/web-client/socket` 的 WebSocket Upgrade 转发到 Console 并保留原始 `Origin`、允许长连接。配套前端的 Docker Nginx 与 **v1.8.1+** 原生前端二进制均已支持 WebSocket Upgrade 转发（低于 v1.8.1 的旧版原生前端二进制需外层代理直接把 `/api/web-client/socket` 指向 Console 后端）。原生 TCP/UDP 端口和服务器密钥继续保留；如需严格防止技术用户绕过 Console 角色控制，建议在部署层进一步关闭公开 `/ws/id`、`/ws/relay` 与裸 21118/21119 端口的浏览器直通旁路，具体示例与兼容边界见 [网关部署说明](../deploy/web-client-gateway/README.zh-CN.md)。仅完成设置表单并不能替代外层反向代理的 WebSocket 转发配置。
 
 授权和单次票据保存在当前 Console 进程内。当前实现适用于单 Console 实例；重启会关闭现有网页会话。多实例部署须让授权 HTTP 请求和对应 WebSocket 到达同一实例，不能在没有会话亲和性的情况下随机分发。
 

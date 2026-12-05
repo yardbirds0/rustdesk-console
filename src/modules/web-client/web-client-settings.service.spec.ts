@@ -233,6 +233,25 @@ describe('WebClientSettingsService', () => {
       enabled: false,
     });
   });
+
+  it('rejects null string fields with 400 and propagates site-settings failures to getActiveConfig', async () => {
+    await expect(
+      service.updateSettings({
+        idServerUrl: null as unknown as string,
+      }),
+    ).rejects.toBeInstanceOf(BadRequestException);
+
+    const failingGeneral = {
+      getSiteSettings: jest.fn().mockRejectedValue(new Error('db offline')),
+    } as unknown as GeneralSettingsService;
+    const withFailingGeneral = new WebClientSettingsService(
+      repository,
+      failingGeneral,
+    );
+    await expect(withFailingGeneral.getActiveConfig()).rejects.toThrow(
+      'db offline',
+    );
+  });
 });
 
 describe('web client settings HTTP contract', () => {

@@ -658,7 +658,7 @@ map $http_upgrade $connection_upgrade {
 }
 ```
 
-> 如果使用 Console Web 自带的 Nginx，它已经包含受控网关的精确路由；但官方原生前端二进制只代理普通 HTTP，不处理 WebSocket Upgrade，需要外层代理直接把 `/api/web-client/socket` 转到 Console 后端，并保留原始 `Origin`。
+> Console Web 的 Docker Nginx 以及 **v1.8.1+** 官方原生前端二进制均已包含 `/api/web-client/socket` 的 WebSocket Upgrade 转发；如果仍在使用低于 v1.8.1 的旧版原生前端二进制，则需要外层代理直接把 `/api/web-client/socket` 转到 Console 后端，并保留原始 `Origin`。
 
 ## 常见问题
 

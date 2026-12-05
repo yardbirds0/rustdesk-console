@@ -344,7 +344,7 @@ export class WebClientSettingsService {
   async getActiveConfig(): Promise<ActiveWebClientSettings> {
     const [map, fallbackSiteFrontendUrl] = await Promise.all([
       this.getSettingsMap(),
-      this.readSiteFrontendUrl(),
+      this.readSiteFrontendUrl(true),
     ]);
     return {
       ...this.parseSettings(map),
@@ -403,22 +403,41 @@ export class WebClientSettingsService {
     ]);
     const current = this.parseSettings(settingsMap);
 
-    const nextIdServerUrl =
-      dto.idServerUrl !== undefined
-        ? dto.idServerUrl.trim()
-        : current.idServerUrl;
-    const nextRelayServerUrl =
-      dto.relayServerUrl !== undefined
-        ? dto.relayServerUrl.trim()
-        : current.relayServerUrl;
-    const nextServerPublicKey =
-      dto.serverPublicKey !== undefined
-        ? dto.serverPublicKey.trim()
-        : current.serverPublicKey;
-    const nextAllowedOrigin =
-      dto.allowedOrigin !== undefined
-        ? dto.allowedOrigin.trim()
-        : current.allowedOrigin;
+    const trimOptionalString = (
+      field: WebClientSettingsIssue['field'],
+      value: unknown,
+      fallback: string | undefined,
+    ): string | undefined => {
+      if (value === undefined) return fallback;
+      if (typeof value !== 'string') {
+        throw new BadRequestException({
+          message: 'Invalid web client configuration',
+          issues: [makeIssue(field)],
+        });
+      }
+      return value.trim();
+    };
+
+    const nextIdServerUrl = trimOptionalString(
+      'idServerUrl',
+      dto.idServerUrl,
+      current.idServerUrl,
+    );
+    const nextRelayServerUrl = trimOptionalString(
+      'relayServerUrl',
+      dto.relayServerUrl,
+      current.relayServerUrl,
+    );
+    const nextServerPublicKey = trimOptionalString(
+      'serverPublicKey',
+      dto.serverPublicKey,
+      current.serverPublicKey,
+    );
+    const nextAllowedOrigin = trimOptionalString(
+      'allowedOrigin',
+      dto.allowedOrigin,
+      current.allowedOrigin,
+    );
 
     // When updating the unified idServerUrl/relayServerUrl without explicitly
     // supplying legacy upstream overrides, clear any stale legacy override so
@@ -428,18 +447,16 @@ export class WebClientSettingsService {
     const clearLegacyRelayUpstream =
       dto.relayServerUrl !== undefined && dto.relayUpstreamUrl === undefined;
 
-    const nextIdUpstreamUrl =
-      dto.idUpstreamUrl !== undefined
-        ? dto.idUpstreamUrl.trim()
-        : clearLegacyIdUpstream
-          ? undefined
-          : current.idUpstreamUrl;
-    const nextRelayUpstreamUrl =
-      dto.relayUpstreamUrl !== undefined
-        ? dto.relayUpstreamUrl.trim()
-        : clearLegacyRelayUpstream
-          ? undefined
-          : current.relayUpstreamUrl;
+    const nextIdUpstreamUrl = trimOptionalString(
+      'idUpstreamUrl',
+      dto.idUpstreamUrl,
+      clearLegacyIdUpstream ? undefined : current.idUpstreamUrl,
+    );
+    const nextRelayUpstreamUrl = trimOptionalString(
+      'relayUpstreamUrl',
+      dto.relayUpstreamUrl,
+      clearLegacyRelayUpstream ? undefined : current.relayUpstreamUrl,
+    );
 
     const merged: WebClientSettings = {
       enabled: dto.enabled ?? current.enabled,
@@ -503,12 +520,13 @@ export class WebClientSettingsService {
     return this.getSettings();
   }
 
-  private async readSiteFrontendUrl(): Promise<string> {
+  private async readSiteFrontendUrl(throwOnError = false): Promise<string> {
     if (!this.generalSettings) return '';
     try {
       const site = await this.generalSettings.getSiteSettings();
       return site.frontendUrl || '';
     } catch (error) {
+      if (throwOnError) throw error;
       this.logger.warn(
         `Unable to load general site settings for web client origin fallback: ${String(error)}`,
       );

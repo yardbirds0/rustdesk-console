@@ -281,4 +281,50 @@ describe('网页远控配置边界', () => {
     await failing.onModuleInit();
     expect(failing.getConfiguration()).toEqual({ enabled: false });
   });
+
+  it('并发刷新中后续读取失败不会丢弃已在途的成功禁用刷新，且忽略非 site 变更通知', async () => {
+    let resolvePendingRead: ((value: ActiveWebClientSettings) => void) | null =
+      null;
+    let callCount = 0;
+    let listener:
+      ((changedKeys?: readonly string[]) => void | Promise<void>) | undefined;
+    const getActiveConfig = jest.fn(() => {
+      callCount += 1;
+      if (callCount === 1) return Promise.resolve({ ...valid });
+      if (callCount === 2) {
+        return new Promise<ActiveWebClientSettings>((resolve) => {
+          resolvePendingRead = resolve;
+        });
+      }
+      return Promise.reject(new Error('transient db blip'));
+    });
+
+    const instance = new WebClientService(
+      { getActiveConfig } as unknown as WebClientSettingsService,
+      {
+        onSettingsUpdated: (
+          cb: (changedKeys?: readonly string[]) => void | Promise<void>,
+        ) => {
+          listener = cb;
+          return () => {};
+        },
+      } as unknown as GeneralSettingsService,
+    );
+    await instance.onModuleInit();
+    expect(instance.getConfiguration().enabled).toBe(true);
+
+    // Non-site general settings changes must not re-read web client config.
+    await listener?.(['watermarkEnabled']);
+    expect(getActiveConfig).toHaveBeenCalledTimes(1);
+
+    // Refresh A (disable) starts; Refresh B (site update) queues while A is pending and fails.
+    const refreshA = instance.refresh();
+    const refreshB = listener?.(['site']);
+    resolvePendingRead!({ enabled: false });
+    await Promise.all([refreshA, refreshB]);
+
+    // A's successful disable state must be applied and retained despite B failing.
+    expect(instance.getConfiguration()).toEqual({ enabled: false });
+    expect(getActiveConfig).toHaveBeenCalledTimes(3);
+  });
 });

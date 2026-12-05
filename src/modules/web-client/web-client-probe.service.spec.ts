@@ -480,4 +480,35 @@ describe('WebClientProbeService', () => {
       webrtcCapable: false,
     });
   });
+
+  it('reports invalid unified URL even when legacy upstream is valid, and keeps connectivity results when device DB lookup fails', async () => {
+    const failingPeerRepo = {
+      findOne: jest.fn().mockRejectedValue(new Error('db timeout')),
+      count: jest.fn(),
+    } as unknown as Repository<Peer>;
+    const tolerantService = new WebClientProbeService(
+      {
+        getActiveConfig: () =>
+          Promise.resolve({
+            ...stored,
+            idUpstreamUrl: `ws://127.0.0.1:${wsPort}`,
+            relayUpstreamUrl: `ws://127.0.0.1:${wsPort}`,
+          }),
+      } as unknown as WebClientSettingsService,
+      { issueProbeTicket } as unknown as WebClientGateway,
+      failingPeerRepo,
+    );
+
+    const res = await tolerantService.probe({
+      idServerUrl: 'https://invalid-scheme.example.test/ws',
+      idUpstreamUrl: `ws://127.0.0.1:${wsPort}`,
+      relayServerUrl: `ws://127.0.0.1:${wsPort}`,
+      deviceUuid: '12345678-1234-1234-1234-123456789abc',
+    });
+
+    expect(res.idServer.status).toBe('invalid');
+    expect(res.relayServer.status).toBe('ok');
+    expect(res.gatewayProbe).not.toBeNull();
+    expect(res.device).toBeUndefined();
+  });
 });

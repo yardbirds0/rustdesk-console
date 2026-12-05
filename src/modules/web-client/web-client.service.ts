@@ -41,7 +41,8 @@ export class WebClientService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(WebClientService.name);
   private state: WebClientState = { kind: 'disabled' };
   private unsubscribeGeneral?: () => void;
-  private refreshGeneration = 0;
+  private inFlightRefresh?: Promise<void>;
+  private refreshPending = false;
 
   constructor(
     private readonly settings: WebClientSettingsService,
@@ -51,8 +52,11 @@ export class WebClientService implements OnModuleInit, OnModuleDestroy {
 
   async onModuleInit(): Promise<void> {
     this.unsubscribeGeneral?.();
-    this.unsubscribeGeneral = this.generalSettings?.onSettingsUpdated(() =>
-      this.refresh(),
+    this.unsubscribeGeneral = this.generalSettings?.onSettingsUpdated(
+      (changedKeys) => {
+        if (changedKeys && !changedKeys.includes('site')) return;
+        return this.refresh();
+      },
     );
     await this.refresh();
   }
@@ -63,7 +67,27 @@ export class WebClientService implements OnModuleInit, OnModuleDestroy {
   }
 
   async refresh(): Promise<void> {
-    const generation = ++this.refreshGeneration;
+    if (this.inFlightRefresh) {
+      this.refreshPending = true;
+      return this.inFlightRefresh;
+    }
+    const run = (async () => {
+      do {
+        this.refreshPending = false;
+        await this.runSingleRefresh();
+      } while (this.refreshPending);
+    })();
+    this.inFlightRefresh = run;
+    try {
+      await run;
+    } finally {
+      if (this.inFlightRefresh === run) {
+        this.inFlightRefresh = undefined;
+      }
+    }
+  }
+
+  private async runSingleRefresh(): Promise<void> {
     let settings: ActiveWebClientSettings;
     try {
       settings = await this.settings.getActiveConfig();
@@ -71,7 +95,6 @@ export class WebClientService implements OnModuleInit, OnModuleDestroy {
       this.logger.warn(`Unable to load web client settings: ${String(error)}`);
       return;
     }
-    if (generation !== this.refreshGeneration) return;
     if (!settings.enabled) {
       this.state = { kind: 'disabled' };
       return;

@@ -18,7 +18,7 @@
 
 上游地址由部署管理员配置，供 Console 后端在容器网络或内网中直连 `hbbs`/`hbbr`，不会暴露给普通浏览器用户，也无需对外公开发布 `/ws/id` 和 `/ws/relay`。客户端收到的中继广告不能覆盖管理员配置的固定上游。
 
-Console Web 的 Docker Nginx 与原生前端二进制均已转发 `/api/web-client/socket` 的 WebSocket Upgrade。若外层还有 HTTPS 反向代理，只需将这一路径（或全站）转发到 Console Web 并保留 `Origin`、Upgrade 和 Connection、允许长连接即可。不要在访问日志、错误页或请求正文调试日志中记录票据；票据仅在首个 WebSocket 数据帧中出现，登录 JWT 不进入远控 Worker。
+Console Web 的 Docker Nginx 与 **v1.8.1+** 原生前端二进制均已转发 `/api/web-client/socket` 的 WebSocket Upgrade（低于 v1.8.1 的旧版原生前端二进制仍需外层代理直接将 `/api/web-client/socket` 路由到 Console 后端）。若外层还有 HTTPS 反向代理，只需将这一路径（或全站）转发到 Console Web 并保留 `Origin`、Upgrade 和 Connection、允许长连接即可。不要在访问日志、错误页或请求正文调试日志中记录票据；票据仅在首个 WebSocket 数据帧中出现，登录 JWT 不进入远控 Worker。
 
 ## 角色升级行为
 

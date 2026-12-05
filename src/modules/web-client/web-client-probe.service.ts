@@ -479,38 +479,18 @@ export class WebClientProbeService {
     const trimmedUuid = deviceUuid?.trim();
     let device: WebClientDeviceReadiness | undefined;
     if (trimmedUuid && this.peerRepository) {
-      const normalizedUuid = normalizeDeviceUuid(trimmedUuid);
-      const peer = await this.peerRepository.findOne({
-        where: { uuid: normalizedUuid },
-      });
-      if (!peer) {
-        device = {
-          found: false,
-          uuid: normalizedUuid,
-          id: '',
-          authorized: false,
-          deviceStatus: 'NOT_FOUND',
-          consoleOnline: false,
-          lastOnline: null,
-          hbbsStatus: 'unavailable',
-          version: '',
-          webrtcCapable: false,
-        };
-      } else {
-        const authorized = Boolean(
-          viewer?.canConnect &&
-          connectScope &&
-          (connectScope.global ||
-            (peer.deviceGroupGuid &&
-              connectScope.deviceGroupGuids.has(peer.deviceGroupGuid))),
-        );
-        if (!authorized) {
+      try {
+        const normalizedUuid = normalizeDeviceUuid(trimmedUuid);
+        const peer = await this.peerRepository.findOne({
+          where: { uuid: normalizedUuid },
+        });
+        if (!peer) {
           device = {
-            found: true,
-            uuid: peer.uuid,
+            found: false,
+            uuid: normalizedUuid,
             id: '',
             authorized: false,
-            deviceStatus: 'ACTIVE',
+            deviceStatus: 'NOT_FOUND',
             consoleOnline: false,
             lastOnline: null,
             hbbsStatus: 'unavailable',
@@ -518,52 +498,80 @@ export class WebClientProbeService {
             webrtcCapable: false,
           };
         } else {
-          const onlineAfter = new Date(Date.now() - ONLINE_HEARTBEAT_WINDOW_MS);
-          const [sameIdCount, enrichment] = await Promise.all([
-            this.peerRepository.count({ where: { id: peer.id } }),
-            this.devicePresence
-              ? this.devicePresence
-                  .enrich([peer], onlineAfter, false)
-                  .catch((error: unknown) => {
-                    this.logger.warn(
-                      `Failed to enrich hbbs presence during web client probe: ${error instanceof Error ? error.message : 'unknown_error'}`,
-                    );
-                    return null;
-                  })
-              : Promise.resolve(null),
-          ]);
-          const duplicate = sameIdCount > 1;
-          const deviceStatus: WebClientDeviceReadiness['deviceStatus'] =
-            duplicate
-              ? 'DUPLICATE'
-              : peer.status === PeerStatus.ACTIVE
-                ? 'ACTIVE'
-                : 'DISABLED';
-          const consoleOnline = Boolean(
-            peer.lastHeartbeat && peer.lastHeartbeat > onlineAfter,
+          const authorized = Boolean(
+            viewer?.canConnect &&
+            connectScope &&
+            (connectScope.global ||
+              (peer.deviceGroupGuid &&
+                connectScope.deviceGroupGuids.has(peer.deviceGroupGuid))),
           );
-          let hbbsStatus: WebClientDeviceReadiness['hbbsStatus'] =
-            'unavailable';
-          if (enrichment?.available) {
-            const view = enrichment.byUuid.get(peer.uuid);
-            if (view?.banned) hbbsStatus = 'banned';
-            else if (view?.online) hbbsStatus = 'online';
-            else hbbsStatus = 'offline';
+          if (!authorized) {
+            device = {
+              found: true,
+              uuid: peer.uuid,
+              id: '',
+              authorized: false,
+              deviceStatus: 'ACTIVE',
+              consoleOnline: false,
+              lastOnline: null,
+              hbbsStatus: 'unavailable',
+              version: '',
+              webrtcCapable: false,
+            };
+          } else {
+            const onlineAfter = new Date(
+              Date.now() - ONLINE_HEARTBEAT_WINDOW_MS,
+            );
+            const [sameIdCount, enrichment] = await Promise.all([
+              this.peerRepository.count({ where: { id: peer.id } }),
+              this.devicePresence
+                ? this.devicePresence
+                    .enrich([peer], onlineAfter, false)
+                    .catch((error: unknown) => {
+                      this.logger.warn(
+                        `Failed to enrich hbbs presence during web client probe: ${error instanceof Error ? error.message : 'unknown_error'}`,
+                      );
+                      return null;
+                    })
+                : Promise.resolve(null),
+            ]);
+            const duplicate = sameIdCount > 1;
+            const deviceStatus: WebClientDeviceReadiness['deviceStatus'] =
+              duplicate
+                ? 'DUPLICATE'
+                : peer.status === PeerStatus.ACTIVE
+                  ? 'ACTIVE'
+                  : 'DISABLED';
+            const consoleOnline = Boolean(
+              peer.lastHeartbeat && peer.lastHeartbeat > onlineAfter,
+            );
+            let hbbsStatus: WebClientDeviceReadiness['hbbsStatus'] =
+              'unavailable';
+            if (enrichment?.available) {
+              const view = enrichment.byUuid.get(peer.uuid);
+              if (view?.banned) hbbsStatus = 'banned';
+              else if (view?.online) hbbsStatus = 'online';
+              else hbbsStatus = 'offline';
+            }
+            const { version, webrtcCapable } = formatPeerVersion(peer.ver);
+            device = {
+              found: true,
+              uuid: peer.uuid,
+              id: peer.id,
+              authorized: true,
+              deviceStatus,
+              consoleOnline,
+              lastOnline: peer.lastHeartbeat?.toISOString() ?? null,
+              hbbsStatus,
+              version,
+              webrtcCapable,
+            };
           }
-          const { version, webrtcCapable } = formatPeerVersion(peer.ver);
-          device = {
-            found: true,
-            uuid: peer.uuid,
-            id: peer.id,
-            authorized: true,
-            deviceStatus,
-            consoleOnline,
-            lastOnline: peer.lastHeartbeat?.toISOString() ?? null,
-            hbbsStatus,
-            version,
-            webrtcCapable,
-          };
         }
+      } catch (error) {
+        this.logger.warn(
+          `Failed to inspect target device during web client probe: ${error instanceof Error ? error.message : 'unknown_error'}`,
+        );
       }
     }
 
@@ -585,29 +593,46 @@ export class WebClientProbeService {
     const clearLegacyRelay =
       dto.relayServerUrl !== undefined && dto.relayUpstreamUrl === undefined;
 
-    const preferredIdUpstream = (
+    const rawIdPrimary = (
+      dto.idServerUrl !== undefined ? dto.idServerUrl : stored.idServerUrl
+    )?.trim();
+    const rawIdUpstream = (
       dto.idUpstreamUrl !== undefined
         ? dto.idUpstreamUrl
         : clearLegacyId
           ? undefined
           : stored.idUpstreamUrl
     )?.trim();
-    const effectiveIdRaw =
-      preferredIdUpstream ||
-      (dto.idServerUrl !== undefined ? dto.idServerUrl : stored.idServerUrl);
+    const invalidIdRaw =
+      (rawIdUpstream && !normalizeWebSocketUrl(rawIdUpstream)
+        ? rawIdUpstream
+        : undefined) ??
+      (rawIdPrimary && !normalizeWebSocketUrl(rawIdPrimary)
+        ? rawIdPrimary
+        : undefined);
+    const effectiveIdRaw = invalidIdRaw ?? (rawIdUpstream || rawIdPrimary);
 
-    const preferredRelayUpstream = (
+    const rawRelayPrimary = (
+      dto.relayServerUrl !== undefined
+        ? dto.relayServerUrl
+        : stored.relayServerUrl
+    )?.trim();
+    const rawRelayUpstream = (
       dto.relayUpstreamUrl !== undefined
         ? dto.relayUpstreamUrl
         : clearLegacyRelay
           ? undefined
           : stored.relayUpstreamUrl
     )?.trim();
+    const invalidRelayRaw =
+      (rawRelayUpstream && !normalizeWebSocketUrl(rawRelayUpstream)
+        ? rawRelayUpstream
+        : undefined) ??
+      (rawRelayPrimary && !normalizeWebSocketUrl(rawRelayPrimary)
+        ? rawRelayPrimary
+        : undefined);
     const effectiveRelayRaw =
-      preferredRelayUpstream ||
-      (dto.relayServerUrl !== undefined
-        ? dto.relayServerUrl
-        : stored.relayServerUrl);
+      invalidRelayRaw ?? (rawRelayUpstream || rawRelayPrimary);
 
     const effectivePublicKeyRaw =
       dto.serverPublicKey !== undefined
