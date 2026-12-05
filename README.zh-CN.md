@@ -523,10 +523,10 @@ docker compose up -d
 
 1. 超级管理员登录 Console；
 2. 进入 **设置 → 网页客户端**（Settings → Web Client）；
-3. 填写允许的来源（完整 HTTPS origin）、公开的 `wss://` ID/中继地址、服务器公钥等；
+3. 填写 Console 后端连接 `hbbs`/`hbbr` 的 WebSocket 地址（支持 `ws://` 或 `wss://`，同 Docker 网络直接填 `ws://hbbs:21118` 与 `ws://hbbr:21119`，本机同网亦可自动探测）和服务器公钥（`id_ed25519.pub`）；允许的来源留空会自动继承通用设置里的站点前端地址，也可按需填写多个来源或本机 `http://localhost`；
 4. 给角色分配 `web_client.connect`，文件传输再加 `web_client.file_transfer`；
-5. 配置反向代理，将 `/api/web-client/socket` 的 WebSocket Upgrade 转发到 Console；
-6. 关闭浏览器直通 hbbs/hbbr 的旁路。
+5. 确保外层反向代理将 `/api/web-client/socket` 的 WebSocket Upgrade 转发到 Console（无需再单独公开 `/ws/id`、`/ws/relay`）；
+6. （可选安全加固）如需防止用户绕过 Console 权限直连服务器，关闭 21118/21119 对公网的浏览器直通旁路。
 
 详细字段、角色范围、审计边界和 Nginx 示例见：
 
