@@ -234,7 +234,7 @@ describe('WebClientSettingsService', () => {
     });
   });
 
-  it('rejects null string fields with 400 and propagates site-settings failures to getActiveConfig', async () => {
+  it('rejects null string fields with 400 and only propagates site-settings failures when enabled config needs fallback', async () => {
     await expect(
       service.updateSettings({
         idServerUrl: null as unknown as string,
@@ -248,9 +248,53 @@ describe('WebClientSettingsService', () => {
       repository,
       failingGeneral,
     );
+
+    // Disabled config still resolves cleanly even when site-settings read fails.
+    await expect(withFailingGeneral.getActiveConfig()).resolves.toMatchObject({
+      enabled: false,
+    });
+
+    // Enabled config with inherited (blank) allowedOrigin must propagate the failure.
+    siteFrontendUrl = 'https://console.example.com';
+    await service.updateSettings({
+      ...valid,
+      allowedOrigin: '',
+    });
     await expect(withFailingGeneral.getActiveConfig()).rejects.toThrow(
       'db offline',
     );
+  });
+
+  it('writes multi-key updates atomically inside a transaction and rolls back on failure', async () => {
+    await service.updateSettings(valid);
+    const origTx = repository.manager.transaction.bind(repository.manager);
+    jest.spyOn(repository.manager, 'transaction').mockImplementationOnce(((
+      cb: (em: unknown) => Promise<unknown>,
+    ) =>
+      origTx(async (txManager) => {
+        const txRepo = txManager.getRepository(SystemSetting);
+        const origSave = txRepo.save.bind(txRepo);
+        let writes = 0;
+        jest.spyOn(txRepo, 'save').mockImplementation(((entity: unknown) => {
+          writes += 1;
+          if (writes === 2) {
+            return Promise.reject(new Error('simulated disk error'));
+          }
+          return origSave(entity);
+        }) as typeof txRepo.save);
+        return cb(txManager);
+      })) as typeof repository.manager.transaction);
+
+    await expect(
+      service.updateSettings({
+        enabled: false,
+        idServerUrl: 'ws://new-hbbs:21118',
+      }),
+    ).rejects.toThrow('simulated disk error');
+
+    const after = await service.getSettings();
+    expect(after.enabled).toBe(true);
+    expect(after.idServerUrl).toBe('ws://hbbs:21118');
   });
 });
 

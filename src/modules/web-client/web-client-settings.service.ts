@@ -339,15 +339,21 @@ export class WebClientSettingsService {
 
   /**
    * Get raw web client settings plus the site frontend URL fallback
-   * (for internal service use).
+   * (for internal service use). Only fails on site-settings errors when
+   * an enabled configuration actually depends on the inherited fallback.
    */
-  async getActiveConfig(): Promise<ActiveWebClientSettings> {
-    const [map, fallbackSiteFrontendUrl] = await Promise.all([
-      this.getSettingsMap(),
-      this.readSiteFrontendUrl(true),
-    ]);
+  async getActiveConfig(options?: {
+    requireSiteFallback?: boolean;
+  }): Promise<ActiveWebClientSettings> {
+    const map = await this.getSettingsMap();
+    const parsed = this.parseSettings(map);
+    const needsSiteFallback =
+      options?.requireSiteFallback ??
+      (parsed.enabled && !parsed.allowedOrigin?.trim());
+    const fallbackSiteFrontendUrl =
+      await this.readSiteFrontendUrl(needsSiteFallback);
     return {
-      ...this.parseSettings(map),
+      ...parsed,
       ...(fallbackSiteFrontendUrl ? { fallbackSiteFrontendUrl } : {}),
     };
   }
@@ -356,10 +362,14 @@ export class WebClientSettingsService {
    * Get web client settings (for API responses).
    * Throws NotFoundException if the configuration does not exist.
    */
-  async getSettings(): Promise<WebClientSettingsView> {
+  async getSettings(
+    prefetchedSiteFrontendUrl?: string,
+  ): Promise<WebClientSettingsView> {
     const [settings, fallbackSiteFrontendUrl] = await Promise.all([
       this.getSettingsMap(),
-      this.readSiteFrontendUrl(),
+      prefetchedSiteFrontendUrl !== undefined
+        ? Promise.resolve(prefetchedSiteFrontendUrl)
+        : this.readSiteFrontendUrl(),
     ]);
     if (!settings.has(this.KEYS.ENABLED))
       throw new NotFoundException('Web client configuration does not exist');
@@ -517,7 +527,7 @@ export class WebClientSettingsService {
     if (Object.keys(updates).length > 0)
       await this.setMultipleSettings(updates);
     this.logger.log('Web client configuration updated');
-    return this.getSettings();
+    return this.getSettings(fallbackSiteFrontendUrl);
   }
 
   private async readSiteFrontendUrl(throwOnError = false): Promise<string> {
@@ -558,19 +568,33 @@ export class WebClientSettingsService {
   private async setMultipleSettings(
     data: Record<string, string>,
   ): Promise<void> {
-    for (const [key, value] of Object.entries(data)) {
-      let setting = await this.settingRepository.findOne({ where: { key } });
-      if (setting) {
-        setting.value = value;
-      } else {
-        setting = this.settingRepository.create({
-          key,
-          value,
-          category: this.CATEGORY,
-          description: `Web client setting ${key}`,
-        });
+    const entries = Object.entries(data);
+    if (entries.length === 0) return;
+
+    const persistAll = async (repo: Repository<SystemSetting>) => {
+      for (const [key, value] of entries) {
+        let setting = await repo.findOne({ where: { key } });
+        if (setting) {
+          setting.value = value;
+        } else {
+          setting = repo.create({
+            key,
+            value,
+            category: this.CATEGORY,
+            description: `Web client setting ${key}`,
+          });
+        }
+        await repo.save(setting);
       }
-      await this.settingRepository.save(setting);
+    };
+
+    const manager = this.settingRepository.manager;
+    if (manager && typeof manager.transaction === 'function') {
+      await manager.transaction(async (txManager) => {
+        await persistAll(txManager.getRepository(SystemSetting));
+      });
+    } else {
+      await persistAll(this.settingRepository);
     }
   }
 }

@@ -586,7 +586,9 @@ export class WebClientProbeService {
     actorGuid?: string,
     timeoutMs = WEB_CLIENT_PROBE_TIMEOUT_MS,
   ): Promise<WebClientProbeResult> {
-    const stored = await this.settings.getActiveConfig();
+    const stored = await this.settings.getActiveConfig({
+      requireSiteFallback: false,
+    });
 
     const clearLegacyId =
       dto.idServerUrl !== undefined && dto.idUpstreamUrl === undefined;

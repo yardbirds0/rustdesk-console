@@ -508,7 +508,7 @@ describe('WebClientProbeService', () => {
 
     expect(res.idServer.status).toBe('invalid');
     expect(res.relayServer.status).toBe('ok');
-    expect(res.gatewayProbe).not.toBeNull();
+    expect(res.gatewayProbe).toEqual(issueProbeTicket.mock.results[0]?.value);
     expect(res.device).toBeUndefined();
   });
 });

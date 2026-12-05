@@ -58,7 +58,16 @@ export class WebClientSettingsController {
   @HttpCode(HttpStatus.OK)
   async updateSettings(@Body() dto: UpdateWebClientSettingsDto) {
     const result = await this.settings.updateSettings(dto);
-    await this.webClient.refresh();
+    this.webClient.applySnapshot({
+      enabled: result.enabled,
+      idServerUrl: result.idServerUrl || undefined,
+      relayServerUrl: result.relayServerUrl || undefined,
+      serverPublicKey: result.serverPublicKey || undefined,
+      allowedOrigin: result.allowedOrigin || undefined,
+      idUpstreamUrl: result.idUpstreamUrl || undefined,
+      relayUpstreamUrl: result.relayUpstreamUrl || undefined,
+      fallbackSiteFrontendUrl: result.siteFrontendOrigin || undefined,
+    });
     return result;
   }
 

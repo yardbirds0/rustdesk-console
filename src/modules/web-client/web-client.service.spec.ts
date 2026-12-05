@@ -327,4 +327,36 @@ describe('网页远控配置边界', () => {
     expect(instance.getConfiguration()).toEqual({ enabled: false });
     expect(getActiveConfig).toHaveBeenCalledTimes(3);
   });
+
+  it('applySnapshot 立即生效禁用态并丢弃此前尚未返回的旧启用读取', async () => {
+    let resolveStaleRead: ((value: ActiveWebClientSettings) => void) | null =
+      null;
+    let calls = 0;
+    const getActiveConfig = jest.fn(() => {
+      calls += 1;
+      if (calls === 1) return Promise.resolve({ ...valid });
+      return new Promise<ActiveWebClientSettings>((resolve) => {
+        resolveStaleRead = resolve;
+      });
+    });
+
+    const instance = new WebClientService({
+      getActiveConfig,
+    } as unknown as WebClientSettingsService);
+    await instance.onModuleInit();
+    expect(instance.getConfiguration().enabled).toBe(true);
+
+    // Start an in-flight read that captured the pre-disable enabled snapshot.
+    const staleRefresh = instance.refresh();
+    // Administrator disables Web Client and controller applies snapshot directly.
+    instance.applySnapshot({ enabled: false });
+    expect(instance.getConfiguration()).toEqual({ enabled: false });
+    expect(instance.isOriginAllowed('https://console.example.com')).toBe(false);
+
+    // The older in-flight read later resolves with enabled: true — must be ignored.
+    resolveStaleRead!({ ...valid });
+    await staleRefresh;
+    expect(instance.getConfiguration()).toEqual({ enabled: false });
+    expect(instance.isOriginAllowed('https://console.example.com')).toBe(false);
+  });
 });

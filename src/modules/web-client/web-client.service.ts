@@ -43,6 +43,7 @@ export class WebClientService implements OnModuleInit, OnModuleDestroy {
   private unsubscribeGeneral?: () => void;
   private inFlightRefresh?: Promise<void>;
   private refreshPending = false;
+  private refreshGen = 0;
 
   constructor(
     private readonly settings: WebClientSettingsService,
@@ -72,22 +73,31 @@ export class WebClientService implements OnModuleInit, OnModuleDestroy {
       return this.inFlightRefresh;
     }
     const run = (async () => {
-      do {
-        this.refreshPending = false;
-        await this.runSingleRefresh();
-      } while (this.refreshPending);
-    })();
-    this.inFlightRefresh = run;
-    try {
-      await run;
-    } finally {
-      if (this.inFlightRefresh === run) {
+      try {
+        do {
+          this.refreshPending = false;
+          await this.runSingleRefresh();
+        } while (this.refreshPending);
+      } finally {
         this.inFlightRefresh = undefined;
       }
-    }
+    })();
+    this.inFlightRefresh = run;
+    await run;
+  }
+
+  /**
+   * Immediately apply a validated persisted settings snapshot to the live
+   * runtime state and invalidate any older in-flight refresh read so a
+   * concurrent stale read can never resurrect an outdated enabled state.
+   */
+  applySnapshot(settings: ActiveWebClientSettings): void {
+    this.refreshGen += 1;
+    this.applyResolvedState(settings);
   }
 
   private async runSingleRefresh(): Promise<void> {
+    const gen = ++this.refreshGen;
     let settings: ActiveWebClientSettings;
     try {
       settings = await this.settings.getActiveConfig();
@@ -95,6 +105,11 @@ export class WebClientService implements OnModuleInit, OnModuleDestroy {
       this.logger.warn(`Unable to load web client settings: ${String(error)}`);
       return;
     }
+    if (gen !== this.refreshGen) return;
+    this.applyResolvedState(settings);
+  }
+
+  private applyResolvedState(settings: ActiveWebClientSettings): void {
     if (!settings.enabled) {
       this.state = { kind: 'disabled' };
       return;
