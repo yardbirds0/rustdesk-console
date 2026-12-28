@@ -28,6 +28,7 @@
 - [这是什么](#这是什么)
 - [功能概览](#功能概览)
 - [部署方式怎么选](#部署方式怎么选)
+- [一键安装（Linux / macOS）](#一键安装linux--macos)
 - [方式一：Docker Compose（推荐）](#方式一docker-compose推荐)
 - [方式二：Docker CLI](#方式二docker-cli)
 - [方式三：预编译二进制](#方式三预编译二进制)
@@ -89,6 +90,26 @@ Console 不替代 hbbs/hbbr。它管理的是"谁可以使用、能管理哪些�
 | Windows / macOS 二进制 | 本地试用 | ❌ 手动更新 |
 
 > "自动更新"指管理员在 **系统更新**（System update）中触发受控更新。它只接受官方稳定版、且后端与前端版本互相兼容；启动时不会自动升级。
+
+## 一键安装（Linux / macOS）
+
+支持 `x86_64`（`amd64`）与 `arm64`（`aarch64`）主机，运行后自动进入支持 **English / 简体中文实时切换**、方向键原位切换与原位编辑、右侧选项说明与实时预览底栏的全屏终端配置面板（在已部署主机重跑时自动进入已有实例管理页，支持一键更新、状态日志、重启、续装/清理未完成残留与两级安全卸载，且绝不覆盖已有 `.env` 与数据；也支持 `--yes` / `--lang` 命令行无交互模式），同时覆盖 **Docker Compose**（可选 Docker Hub / GHCR / 阿里云 ACR 镜像源、配套 `server` 服务端与 `updater` 界面一键更新）和 **Linux systemd 原生安装**（自动识别 `glibc` / `musl`，校验 `update-manifest.json` 与压缩包 SHA-256 后调用官方 `deployment/install-linux.sh`）：
+
+```bash
+# Linux（默认安装到 /opt/rustdesk-console）
+curl -fsSL https://raw.githubusercontent.com/databk/rustdesk-console/main/install.sh | sudo sh
+
+# macOS + Docker Desktop（无需 sudo，默认安装到 ~/rustdesk-console）
+curl -fsSL https://raw.githubusercontent.com/databk/rustdesk-console/main/install.sh | sh
+```
+
+如需先下载检查再运行，或通过命令行参数无交互部署（完整参数见 `sh install.sh --help`）：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/databk/rustdesk-console/main/install.sh -o install.sh
+# 示例：使用阿里云 ACR 镜像源并开启配套服务端与界面一键更新
+sudo sh install.sh --yes --registry acr --profiles server,updater --relay-address relay.example.com:21117
+```
 
 ## 方式一：Docker Compose（推荐）
 

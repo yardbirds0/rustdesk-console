@@ -86,6 +86,25 @@ Connection · File transfer · Security alarm · Console operation logging
 
 > **Administrator account**: on first start, open the web UI and complete the setup form at `/setup` to create the administrator.
 
+### One-Click Install (Linux / macOS)
+
+Supports `x86_64` (`amd64`) and `arm64` (`aarch64`) hosts, launching a bilingual (`English` / `简体中文`) full-screen interactive configurator (with in-place field editing, live contextual details, preview bar, and automatic existing-deployment detection for updates, status/logs, restarts, resuming incomplete setups, or safe uninstall without touching `.env` / data) or non-interactive CLI setup for both **Docker Compose** (Docker Hub / GHCR / Alibaba Cloud ACR, optional `server` and `updater` profiles) and **Linux systemd** (`glibc` and `musl`, verifying `update-manifest.json` and archive SHA-256 before running `deployment/install-linux.sh`):
+
+```bash
+# Linux (installs to /opt/rustdesk-console by default)
+curl -fsSL https://raw.githubusercontent.com/databk/rustdesk-console/main/install.sh | sudo sh
+
+# macOS with Docker Desktop (no sudo; installs to ~/rustdesk-console by default)
+curl -fsSL https://raw.githubusercontent.com/databk/rustdesk-console/main/install.sh | sh
+```
+
+To inspect the script before executing, or run non-interactively (see `sh install.sh --help` for all options):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/databk/rustdesk-console/main/install.sh -o install.sh
+sudo sh install.sh --yes --profiles server,updater --relay-address relay.example.com:21117
+```
+
 ### Docker (Recommended)
 
 Download [`docker-compose.yml`](docker-compose.yml) and [`.env.example`](.env.example) into a directory on the Linux Docker host, then create a protected `.env` file:
